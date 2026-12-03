@@ -24,7 +24,8 @@ struct DeviceOptions {
     std::uint32_t command_memory_bytes{DK_QUEUE_MIN_CMDMEM_SIZE};
 };
 
-// A deko device and a compute queue of this project's own.
+// A deko device and a compute queue either of this project's own or borrowed
+// from a process that already has a deko3d owned swapchain.
 class Device {
 public:
     Device() noexcept = default;
@@ -36,6 +37,8 @@ public:
     Device& operator=(Device&&) = delete;
 
     [[nodiscard]] ErrorCode create(const DeviceOptions& options) noexcept;
+
+    [[nodiscard]] ErrorCode adopt(DkDevice device, DkQueue queue) noexcept;
 
     void destroy() noexcept;
 
@@ -60,6 +63,7 @@ private:
 
     DkDevice device_{};
     DkQueue queue_{};
+    bool owned_{};
     std::array<char, 192> message_{};
 };
 

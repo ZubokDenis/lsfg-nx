@@ -401,19 +401,28 @@ ErrorCode Executor::record_download(
     return copy(image, staging, offset, false);
 }
 
-ErrorCode Executor::run() {
+ErrorCode Executor::finish(DkCmdList& out) {
+    out = 0;
     if (commands_ == nullptr || !recording_) {
         return ErrorCode::invalid_state;
     }
+
+    recording_ = false;
     if (out_of_memory_) {
         return ErrorCode::out_of_memory;
     }
 
-    recording_ = false;
-
-    const DkCmdList list = dkCmdBufFinishList(commands_);
-    if (list == 0) {
+    out = dkCmdBufFinishList(commands_);
+    if (out == 0) {
         return ErrorCode::backend_dispatch_failed;
+    }
+    return ErrorCode::ok;
+}
+
+ErrorCode Executor::run() {
+    DkCmdList list = 0;
+    if (const ErrorCode code = finish(list); !succeeded(code)) {
+        return code;
     }
 
     const DkQueue queue = device_->queue();

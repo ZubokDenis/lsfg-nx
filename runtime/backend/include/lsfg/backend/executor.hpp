@@ -106,6 +106,8 @@ public:
     // Submits what has been recorded and waits for the queue to drain.
     [[nodiscard]] ErrorCode run();
 
+    [[nodiscard]] ErrorCode finish(DkCmdList& out);
+
     [[nodiscard]] std::uint32_t recorded_dispatches() const noexcept {
         return recorded_;
     }

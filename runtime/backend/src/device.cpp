@@ -150,10 +150,33 @@ ErrorCode Device::create(const DeviceOptions& options) noexcept {
         return ErrorCode::backend_unavailable;
     }
 
+    owned_ = true;
+    return ErrorCode::ok;
+}
+
+ErrorCode Device::adopt(const DkDevice device, const DkQueue queue) noexcept {
+    if (device_ != nullptr) {
+        return ErrorCode::invalid_state;
+    }
+    if (device == nullptr || queue == nullptr) {
+        return ErrorCode::invalid_argument;
+    }
+
+    message_[0] = '\0';
+    device_ = device;
+    queue_ = queue;
+    owned_ = false;
     return ErrorCode::ok;
 }
 
 void Device::destroy() noexcept {
+    if (!owned_) {
+        queue_ = nullptr;
+        device_ = nullptr;
+        return;
+    }
+    owned_ = false;
+
     if (queue_ != nullptr) {
         dkQueueWaitIdle(queue_);
         dkQueueDestroy(queue_);
@@ -162,43 +185,6 @@ void Device::destroy() noexcept {
     if (device_ != nullptr) {
         dkDeviceDestroy(device_);
         device_ = nullptr;
-    }
-}
-
-BorrowedMemoryBlock::~BorrowedMemoryBlock() {
-    destroy();
-}
-
-ErrorCode BorrowedMemoryBlock::create(
-    const Device& device, const BorrowedMemoryOptions& options) noexcept {
-    if (memory_ != nullptr) {
-        return ErrorCode::invalid_state;
-    }
-    if (!device.valid() || options.nvmap_id == 0 || options.expected_size == 0) {
-        return ErrorCode::invalid_argument;
-    }
-
-    DkBorrowedMemBlockMaker maker;
-    dkBorrowedMemBlockMakerDefaults(
-        &maker, device.handle(), options.nvmap_id, options.expected_size);
-    maker.flags = DkMemBlockFlags_Image
-        | (options.gpu_cached ? DkMemBlockFlags_GpuCached : DkMemBlockFlags_GpuUncached);
-
-    memory_ = dkMemBlockCreateBorrowed(&maker);
-    if (memory_ == nullptr) {
-        return ErrorCode::backend_unavailable;
-    }
-    if (!dkMemBlockIsBorrowed(memory_) || dkMemBlockGetSize(memory_) != options.expected_size) {
-        destroy();
-        return ErrorCode::backend_unavailable;
-    }
-    return ErrorCode::ok;
-}
-
-void BorrowedMemoryBlock::destroy() noexcept {
-    if (memory_ != nullptr) {
-        dkMemBlockDestroy(memory_);
-        memory_ = nullptr;
     }
 }
 
