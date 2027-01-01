@@ -8,6 +8,7 @@
 #include <coexistence_dksh.h>
 
 #include <deko3d.h>
+#include <saltysd_dynamic.h>
 #include <switch.h>
 
 #include <array>
@@ -18,7 +19,7 @@
 namespace lsfg::plugin::coexistence {
 namespace {
 
-constexpr std::size_t arena_capacity = 512U * 1024U;
+constexpr std::size_t arena_capacity = 2U * 1024U * 1024U;
 constexpr std::uint32_t command_memory_size = DK_MEMBLOCK_ALIGNMENT;
 constexpr std::int64_t completion_timeout_ns = 2'000'000'000LL;
 constexpr std::size_t program_header_size = 64;
@@ -43,13 +44,36 @@ struct DkshHeader {
 
 static_assert(sizeof(DkshHeader) == 24);
 
-struct alignas(DK_MEMBLOCK_ALIGNMENT) Arena {
-    std::array<std::byte, arena_capacity> storage{};
+struct Arena {
+    std::byte* storage{};
+    std::size_t capacity{};
     std::size_t used{};
 };
 
+using AlignedAllocFn = void* (*)(std::size_t, std::size_t);
+
 Arena g_arena{};
 DkFence g_completion_fence{};
+
+[[nodiscard]] bool ensure_arena() noexcept {
+    if (g_arena.storage != nullptr) {
+        g_arena.used = 0;
+        return true;
+    }
+    const auto alloc_fn = reinterpret_cast<AlignedAllocFn>(
+        SaltySDCore_FindSymbolBuiltin("aligned_alloc"));
+    if (alloc_fn == nullptr) {
+        return false;
+    }
+    void* const memory = alloc_fn(DK_MEMBLOCK_ALIGNMENT, arena_capacity);
+    if (memory == nullptr) {
+        return false;
+    }
+    g_arena.storage = static_cast<std::byte*>(memory);
+    g_arena.capacity = arena_capacity;
+    g_arena.used = 0;
+    return true;
+}
 
 void notify(const ProgressCallback progress, const Stage stage) noexcept {
     if (progress != nullptr) {
@@ -65,12 +89,12 @@ void notify(const ProgressCallback progress, const Stage stage) noexcept {
     }
 
     const std::size_t offset = (arena.used + alignment - 1U) & ~(alignment - 1U);
-    if (offset > arena.storage.size() || size > arena.storage.size() - offset) {
+    if (arena.storage == nullptr || offset > arena.capacity || size > arena.capacity - offset) {
         *out = nullptr;
         return DkResult_OutOfMemory;
     }
 
-    *out = arena.storage.data() + offset;
+    *out = arena.storage + offset;
     arena.used = offset + size;
     return DkResult_Success;
 }
@@ -196,8 +220,11 @@ const char* stage_name(const Stage stage) noexcept {
 Result run(
     const ExternalLayout& external_layout, const ProgressCallback progress) noexcept {
     Result result{};
-    g_arena.used = 0;
     g_completion_fence = {};
+
+    if (!ensure_arena()) {
+        return result;
+    }
 
     DkDevice device{};
     DkQueue queue{};
