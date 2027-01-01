@@ -12,6 +12,7 @@ The plugin only loads in these games:
 
   `/SaltySD/plugins/0100ECD018EBE000/`  Paper Mario: The Thousand-Year Door
   `/SaltySD/plugins/0100E95004038000/`  Xenoblade Chronicles 2
+  `/SaltySD/plugins/01007820196A6000/`  Red Dead Redemption
 
 It reads its title record from:
 

@@ -4,6 +4,7 @@ set(sd_package_root "${CMAKE_BINARY_DIR}/sd-package")
 set(plugin_title_ids
     "0100ECD018EBE000" # Paper Mario: The Thousand-Year Door
     "0100E95004038000" # Xenoblade Chronicles 2
+    "01007820196A6000" # Red Dead Redemption
 )
 
 get_target_property(prepare_nro_file lsfg_prepare_nro DKP_FILE)
