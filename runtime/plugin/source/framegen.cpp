@@ -87,7 +87,13 @@ std::uint32_t g_generated_image_idx{0xFFFF'FFFFU};
 // Heap-allocated backend objects (placed in our private game-thread arena).
 backend::Device* g_device{};
 backend::Resources* g_resources{};
-backend::Executor* g_executor{};
+constexpr std::uint32_t max_phases = 8;
+
+// Pre-recorded LSFG command lists (one per schedule phase) so deko3d's
+// CmdBuf::clear() chunk-chain leak never runs per frame.
+std::array<backend::Executor*, max_phases> g_executors{};
+std::array<DkCmdList, max_phases> g_cmd_lists{};
+std::uint32_t g_cycle_len{};
 backend::Plan* g_plan{};
 backend::Schedule* g_schedule{};
 cache::Loaded* g_cache{};
@@ -398,10 +404,24 @@ void init() noexcept {
         return;
     }
 
-    g_executor = new backend::Executor();
-    if (!succeeded(g_executor->create(*g_device, *g_cache, *g_plan, *g_resources, {}))) {
+    g_cycle_len = g_schedule->cycle;
+    if (g_cycle_len == 0 || g_cycle_len > max_phases) {
         report::note("fg_init", 0, 13);
         return;
+    }
+    for (std::uint32_t phase = 0; phase < g_cycle_len; ++phase) {
+        g_executors[phase] = new backend::Executor();
+        if (!succeeded(g_executors[phase]->create(*g_device, *g_cache, *g_plan, *g_resources, {}))) {
+            report::note("fg_init", 0, 13);
+            return;
+        }
+        g_executors[phase]->begin();
+        if (!succeeded(g_executors[phase]->record_chain(*g_schedule, phase))
+            || !succeeded(g_executors[phase]->finish(g_cmd_lists[phase]))
+            || g_cmd_lists[phase] == 0) {
+            report::note("fg_init", 0, 13);
+            return;
+        }
     }
 
     DkMemBlockMaker cm;
@@ -542,12 +562,13 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
         return false;
     }
 
-    // 4. Generate intermediate frame N-0.5 via LSFG (performance 1:4, 720p).
-    g_executor->begin();
-    const ErrorCode rec = g_executor->record_chain(*g_schedule, g_real_frames);
-    const ErrorCode run = succeeded(rec) ? g_executor->run() : rec;
+    // 4. Generate intermediate frame N-0.5 via pre-recorded LSFG command list
+    //    (zero per-frame CtrlMemChunk allocations / zero deko3d leak).
+    const std::uint32_t phase = g_real_frames % g_cycle_len;
+    dkQueueSubmitCommands(g_device->queue(), g_cmd_lists[phase]);
+    dkQueueWaitIdle(g_device->queue());
     const std::uint64_t lsfg_us = ticks_to_us(armGetSystemTick() - t0);
-    if (!succeeded(run) || dkQueueIsInErrorState(g_device->queue())) {
+    if (dkQueueIsInErrorState(g_device->queue())) {
         ++g_real_frames;
         return false;
     }
