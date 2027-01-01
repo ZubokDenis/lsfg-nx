@@ -96,8 +96,7 @@ constexpr std::int64_t coexistence_start_delay_ns = 1'000'000'000LL;
 Thread g_coexistence_thread{};
 alignas(0x1000) std::array<std::byte, coexistence_stack_size> g_coexistence_stack{};
 
-void report_coexistence_progress(const coexistence::Stage stage) noexcept {
-    report::on_coexistence_progress(coexistence::stage_name(stage));
+void report_coexistence_progress(const coexistence::Stage /*stage*/) noexcept {
 }
 
 instrument::TextureRecord g_display_texture{};
@@ -262,21 +261,22 @@ int texture_initialize(Texture* const texture, const TextureBuilder* const build
     record.storage_class = read(g_queries.storage_class);
 
     static std::uint32_t display_logged = 0;
-    if ((record.flags & 0x01U) != 0U && display_logged < 1U) {
+    if ((record.flags & 0x01U) != 0U && display_logged < 3U) {
         ++display_logged;
-        g_display_texture = record;
-        g_has_display_texture.store(true, std::memory_order_release);
-        report::note("disp_wh",
-            (static_cast<std::uint64_t>(record.width) << 32) | record.height,
-            (static_cast<std::uint64_t>(record.depth) << 32) | record.levels);
-        report::note("disp_fmt",
-            (static_cast<std::uint64_t>(record.format) << 32) | record.flags,
-            (static_cast<std::uint64_t>(record.target) << 32) | record.stride);
-        report::note("disp_pool",
-            (static_cast<std::uint64_t>(record.pool_flags) << 32) | record.storage_class,
-            record.samples);
-        report::note("disp_mem", record.storage_size, record.storage_alignment);
-        report::note("disp_off", record.storage_offset, record.pool_size);
+        if (display_logged == 1U) {
+            g_display_texture = record;
+            g_has_display_texture.store(true, std::memory_order_release);
+        }
+        report::note("disp_pool_addr", record.pool_cpu_address, record.pool_address);
+        report::note("disp_tex", record.handle, record.texture_address);
+        if (display_logged == 1U) {
+            report::note("disp_meta",
+                (static_cast<std::uint64_t>(record.width) << 32) | record.height,
+                (static_cast<std::uint64_t>(record.format) << 32) | record.flags);
+            report::note("disp_kind",
+                (static_cast<std::uint64_t>(record.pool_flags) << 32) | record.storage_class,
+                record.storage_size);
+        }
     }
 
     const Observe observe;
