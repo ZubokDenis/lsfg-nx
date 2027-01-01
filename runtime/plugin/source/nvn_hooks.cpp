@@ -253,7 +253,7 @@ int texture_initialize(Texture* const texture, const TextureBuilder* const build
     record.storage_class = read(g_queries.storage_class);
 
     static std::uint32_t display_logged = 0;
-    if ((record.flags & 0x08U) != 0U && display_logged < 1U) {
+    if ((record.flags & 0x01U) != 0U && display_logged < 1U) {
         ++display_logged;
         report::note("disp_wh",
             (static_cast<std::uint64_t>(record.width) << 32) | record.height,
