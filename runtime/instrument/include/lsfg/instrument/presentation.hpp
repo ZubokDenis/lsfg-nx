@@ -69,7 +69,7 @@ struct TextureRecord {
 // The last few textures the game built.
 class TextureLog {
 public:
-    static constexpr std::size_t capacity = 64;
+    static constexpr std::size_t capacity = 256;
 
     void record(const TextureRecord& texture) noexcept;
 

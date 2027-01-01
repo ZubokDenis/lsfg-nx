@@ -252,6 +252,22 @@ int texture_initialize(Texture* const texture, const TextureBuilder* const build
     record.target = read(g_queries.target);
     record.storage_class = read(g_queries.storage_class);
 
+    static std::uint32_t display_logged = 0;
+    if ((record.flags & 0x08U) != 0U && display_logged < 1U) {
+        ++display_logged;
+        report::note("disp_wh",
+            (static_cast<std::uint64_t>(record.width) << 32) | record.height,
+            (static_cast<std::uint64_t>(record.depth) << 32) | record.levels);
+        report::note("disp_fmt",
+            (static_cast<std::uint64_t>(record.format) << 32) | record.flags,
+            (static_cast<std::uint64_t>(record.target) << 32) | record.stride);
+        report::note("disp_pool",
+            (static_cast<std::uint64_t>(record.pool_flags) << 32) | record.storage_class,
+            record.samples);
+        report::note("disp_mem", record.storage_size, record.storage_alignment);
+        report::note("disp_off", record.storage_offset, record.pool_size);
+    }
+
     const Observe observe;
     observe->textures.record(record);
     return result;
@@ -276,6 +292,7 @@ void window_builder_set_textures(
             g_staged.handles[index] = handle_of(textures[index]);
         }
     }
+    report::note("win_set_tex", handle_of(builder), static_cast<std::uint64_t>(count));
 
     if (should_trace(EventKind::window_builder_set_textures)) {
         observe->trace.push(EventKind::window_builder_set_textures, now(), handle_of(builder),
@@ -288,6 +305,7 @@ int window_initialize(Window* const window, const WindowBuilder* const builder) 
     const int result = original(window, builder);
 
     trace(EventKind::window_initialize, handle_of(window), static_cast<std::uint64_t>(result));
+    report::note("win_init", handle_of(window), static_cast<std::uint64_t>(result));
     if (result == 0) {
         return result;
     }
@@ -299,6 +317,10 @@ int window_initialize(Window* const window, const WindowBuilder* const builder) 
         ++observe->window_initializations;
 
         if (g_staged.builder != builder || g_staged.count == 0 || g_staged.overflowed) {
+            report::note("win_stage_miss",
+                handle_of(g_staged.builder) == handle_of(builder) ? 1ULL : 0ULL,
+                (static_cast<std::uint64_t>(g_staged.count) << 32)
+                    | (g_staged.overflowed ? 1ULL : 0ULL));
             return result;
         }
 
