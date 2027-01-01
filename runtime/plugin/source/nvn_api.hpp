@@ -52,6 +52,7 @@ using QueuePresentTexture = void (*)(Queue* queue, Window* window, int texture_i
 using QueueSubmitCommands = void (*)(Queue* queue, int count, const std::uint64_t* handles);
 using QueueFinish = void (*)(Queue* queue);
 using QueueFenceSync = void (*)(Queue* queue, Sync* sync, int condition, int flags);
+using SyncInitialize = int (*)(Sync* sync, Device* device);
 using SyncWait = int (*)(Sync* sync, std::uint64_t timeout_ns);
 
 } // namespace lsfg::plugin::nvn

@@ -33,10 +33,20 @@ constexpr const char* cache_dir
 constexpr std::uint32_t module_count = 25;
 constexpr std::size_t blob_capacity = 192U * 1024U;
 constexpr std::uint32_t max_swapchain = 3;
-constexpr std::uint32_t bench_frames = 6;
+constexpr std::uint32_t fg_width = 1280;
+constexpr std::uint32_t fg_height = 720;
 constexpr std::uint64_t tick_freq = 19'200'000ULL;
+constexpr std::uint64_t acquire_timeout_ns = 100'000'000ULL; // 100 ms
 
 using AlignedAllocFn = void* (*)(std::size_t, std::size_t);
+
+// Boot heap for static constructors (__libc_init_array) and small metadata,
+// followed by a private game-thread arena handed to deko3d + std::vector.
+alignas(0x1000) std::uint8_t g_boot_heap[64U * 1024U]{};
+std::size_t g_boot_used{};
+std::uint8_t* g_big_heap{};
+std::size_t g_big_size{};
+std::size_t g_big_used{};
 
 // Preloaded performance 1:4 cache bytes (manifest + 25 DKSH modules).
 std::array<std::uint8_t, blob_capacity> g_blob{};
@@ -58,8 +68,11 @@ std::uint32_t g_swapchain_count{};
 
 bool g_init_attempted{};
 bool g_ready{};
-std::uint32_t g_frame{};
-std::uint32_t g_bench_done{};
+bool g_has_prev{};
+std::uint32_t g_warmup_frames{};
+std::uint32_t g_real_frames{};
+std::uint32_t g_generated_frames{};
+std::uint32_t g_generated_image_idx{0xFFFF'FFFFU};
 
 // Heap-allocated backend objects (placed in our private game-thread arena).
 backend::Device* g_device{};
@@ -71,8 +84,36 @@ cache::Loaded* g_cache{};
 DkMemBlock g_copy_cmd_mem{};
 DkCmdBuf g_copy_cmd{};
 
+// Backup of the current real 1080p frame so we can present generated N-0.5
+// on slot `index` and real N on the next acquired slot without overwriting it.
+DkMemBlock g_real_mem{};
+DkImage g_real_image{};
+
 [[nodiscard]] std::uint64_t ticks_to_us(const std::uint64_t ticks) noexcept {
     return (ticks * 1'000'000ULL) / tick_freq;
+}
+
+extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
+    if (incr < 0) {
+        return reinterpret_cast<void*>(-1);
+    }
+    const std::size_t need = static_cast<std::size_t>(incr);
+    if (g_big_heap != nullptr) {
+        const std::size_t aligned = (g_big_used + 15U) & ~static_cast<std::size_t>(15U);
+        if (aligned <= g_big_size && need <= g_big_size - aligned) {
+            void* const ptr = g_big_heap + aligned;
+            g_big_used = aligned + need;
+            return ptr;
+        }
+        return reinterpret_cast<void*>(-1);
+    }
+    const std::size_t aligned = (g_boot_used + 15U) & ~static_cast<std::size_t>(15U);
+    if (aligned <= sizeof(g_boot_heap) && need <= sizeof(g_boot_heap) - aligned) {
+        void* const ptr = g_boot_heap + aligned;
+        g_boot_used = aligned + need;
+        return ptr;
+    }
+    return reinterpret_cast<void*>(-1);
 }
 
 [[nodiscard]] bool read_into_blob(
@@ -97,37 +138,6 @@ DkCmdBuf g_copy_cmd{};
     out_size = total;
     cursor += total;
     return true;
-}
-
-// Boot heap for static constructors (__libc_init_array) and small metadata,
-// followed by a private game-thread arena handed to deko3d + std::vector.
-alignas(0x1000) std::uint8_t g_boot_heap[64U * 1024U]{};
-std::size_t g_boot_used{};
-std::uint8_t* g_big_heap{};
-std::size_t g_big_size{};
-std::size_t g_big_used{};
-
-extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
-    if (incr < 0) {
-        return reinterpret_cast<void*>(-1);
-    }
-    const std::size_t need = static_cast<std::size_t>(incr);
-    if (g_big_heap != nullptr) {
-        const std::size_t aligned = (g_big_used + 15U) & ~static_cast<std::size_t>(15U);
-        if (aligned <= g_big_size && need <= g_big_size - aligned) {
-            void* const ptr = g_big_heap + aligned;
-            g_big_used = aligned + need;
-            return ptr;
-        }
-        return reinterpret_cast<void*>(-1);
-    }
-    const std::size_t aligned = (g_boot_used + 15U) & ~static_cast<std::size_t>(15U);
-    if (aligned <= sizeof(g_boot_heap) && need <= sizeof(g_boot_heap) - aligned) {
-        void* const ptr = g_boot_heap + aligned;
-        g_boot_used = aligned + need;
-        return ptr;
-    }
-    return reinterpret_cast<void*>(-1);
 }
 
 [[nodiscard]] bool grow_plugin_heap(std::uint64_t& out_mb) noexcept {
@@ -199,17 +209,67 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
     return g_swapchain_count >= 2;
 }
 
-constexpr std::uint32_t fg_width = 1280;
-constexpr std::uint32_t fg_height = 720;
+[[nodiscard]] bool create_real_backup(const DkDevice device) noexcept {
+    const coexistence::ExternalLayout& ref = g_swapchain[0].layout;
+    DkImageLayoutMaker maker;
+    dkImageLayoutMakerDefaults(&maker, device);
+    maker.type = DkImageType_2D;
+    maker.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
+    maker.format = DkImageFormat_RGBA8_Unorm;
+    maker.msMode = DkMsMode_1x;
+    maker.dimensions[0] = ref.width;
+    maker.dimensions[1] = ref.height;
+    maker.dimensions[2] = 1;
+    maker.mipLevels = 1;
+
+    DkImageLayout layout{};
+    dkImageLayoutInitialize(&layout, &maker);
+    const std::uint64_t size = dkImageLayoutGetSize(&layout);
+    const std::uint64_t mask = DK_MEMBLOCK_ALIGNMENT - 1ULL;
+    const std::uint32_t rounded = static_cast<std::uint32_t>((size + mask) & ~mask);
+
+    DkMemBlockMaker mm;
+    dkMemBlockMakerDefaults(&mm, device, rounded);
+    mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    g_real_mem = dkMemBlockCreate(&mm);
+    if (g_real_mem == nullptr) {
+        return false;
+    }
+    dkImageInitialize(&g_real_image, &layout, g_real_mem, 0);
+    return true;
+}
+
+[[nodiscard]] bool run_copy(
+    const DkImage* const src, const DkImage* const dst,
+    const std::uint32_t sw, const std::uint32_t sh,
+    const std::uint32_t dw, const std::uint32_t dh,
+    const bool blit) noexcept {
+    dkCmdBufClear(g_copy_cmd);
+    dkCmdBufAddMemory(g_copy_cmd, g_copy_cmd_mem, 0, DK_MEMBLOCK_ALIGNMENT);
+    DkImageView sv;
+    dkImageViewDefaults(&sv, src);
+    DkImageView dv;
+    dkImageViewDefaults(&dv, dst);
+    const DkImageRect sr{0, 0, 0, sw, sh, 1};
+    const DkImageRect dr{0, 0, 0, dw, dh, 1};
+    if (blit) {
+        dkCmdBufBlitImage(g_copy_cmd, &sv, &sr, &dv, &dr, DkBlitFlag_FilterLinear, 0);
+    } else {
+        dkCmdBufCopyImage(g_copy_cmd, &sv, &sr, &dv, &dr, 0);
+    }
+    const DkCmdList list = dkCmdBufFinishList(g_copy_cmd);
+    if (list == 0) {
+        return false;
+    }
+    dkQueueSubmitCommands(g_device->queue(), list);
+    dkQueueWaitIdle(g_device->queue());
+    return !dkQueueIsInErrorState(g_device->queue());
+}
 
 void init() noexcept {
     g_init_attempted = true;
-    if (!g_preloaded) {
-        report::note("fg_init", 0, 1);
-        return;
-    }
-    if (!nv_session::captured()) {
-        report::note("fg_init", 0, 2);
+    if (!g_preloaded || !nv_session::captured()) {
+        report::note("fg_init", 0, !g_preloaded ? 1ULL : 2ULL);
         return;
     }
 
@@ -218,7 +278,6 @@ void init() noexcept {
         report::note("fg_init", 0, 3);
         return;
     }
-    report::note("fg_heap_mb", arena_mb, g_swapchain_count);
 
     std::array<std::span<const std::uint8_t>, module_count> modules{};
     for (std::uint32_t i = 0; i < module_count; ++i) {
@@ -226,31 +285,39 @@ void init() noexcept {
     }
 
     g_cache = new cache::Loaded();
-    const ErrorCode loaded = cache::read_from_memory(
-        {g_blob.data(), g_manifest_size}, modules, *g_cache);
-    if (!succeeded(loaded)) {
-        report::note("fg_init_cache", 0, static_cast<std::uint64_t>(loaded));
+    if (!succeeded(cache::read_from_memory(
+            {g_blob.data(), g_manifest_size}, modules, *g_cache))) {
+        report::note("fg_init", 0, 4);
         return;
     }
 
-    const graph::Extent extent{.width = fg_width, .height = fg_height};
     const backend::Request req{
         .config = g_cache->graph.config,
         .precision = cache::Precision::high,
-        .output = extent,
+        .output = {.width = fg_width, .height = fg_height},
         .memory_budget_bytes = 64ULL * 1024U * 1024U,
     };
-
     g_plan = new backend::Plan();
     backend::Rejection why{};
     if (!backend::accept(*g_cache, req, *g_plan, why)) {
-        report::note("fg_init_accept", static_cast<std::uint64_t>(why.code), why.observed);
+        report::note("fg_init", 0, 5);
+        return;
+    }
+
+    for (std::uint32_t i = 0; i < g_plan->images.size(); ++i) {
+        if (g_plan->images[i].role == graph::ImageRole::generated) {
+            g_generated_image_idx = i;
+            break;
+        }
+    }
+    if (g_generated_image_idx == 0xFFFF'FFFFU) {
+        report::note("fg_init", 0, 6);
         return;
     }
 
     g_schedule = new backend::Schedule();
     if (!succeeded(backend::schedule(g_cache->graph, *g_schedule))) {
-        report::note("fg_init", 0, 6);
+        report::note("fg_init", 0, 7);
         return;
     }
 
@@ -258,13 +325,14 @@ void init() noexcept {
     dkDeviceMakerDefaults(&dm);
     DkDevice dk_dev = dkDeviceCreate(&dm);
     if (dk_dev == nullptr) {
-        report::note("fg_init", 0, 7);
+        report::note("fg_init", 0, 8);
         return;
     }
 
     DkQueueMaker qm;
     dkQueueMakerDefaults(&qm, dk_dev);
-    qm.flags = DkQueueFlags_Graphics | DkQueueFlags_Compute | DkQueueFlags_MediumPrio | DkQueueFlags_DisableZcull;
+    qm.flags = DkQueueFlags_Graphics | DkQueueFlags_Compute | DkQueueFlags_MediumPrio
+        | DkQueueFlags_DisableZcull;
     qm.commandMemorySize = DK_QUEUE_MIN_CMDMEM_SIZE;
     qm.flushThreshold = DK_QUEUE_MIN_CMDMEM_SIZE / 8U;
     if (g_plan->max_scratch_bytes_per_warp != 0) {
@@ -275,7 +343,7 @@ void init() noexcept {
     DkQueue dk_q = dkQueueCreate(&qm);
     if (dk_q == nullptr) {
         dkDeviceDestroy(dk_dev);
-        report::note("fg_init", 0, 7);
+        report::note("fg_init", 0, 9);
         return;
     }
 
@@ -283,12 +351,12 @@ void init() noexcept {
     if (!succeeded(g_device->adopt(dk_dev, dk_q))) {
         dkQueueDestroy(dk_q);
         dkDeviceDestroy(dk_dev);
-        report::note("fg_init", 0, 7);
+        report::note("fg_init", 0, 10);
         return;
     }
 
-    if (!wrap_swapchain(g_device->handle())) {
-        report::note("fg_init", 0, 8);
+    if (!wrap_swapchain(g_device->handle()) || !create_real_backup(g_device->handle())) {
+        report::note("fg_init", 0, 11);
         return;
     }
 
@@ -299,13 +367,13 @@ void init() noexcept {
         .memory_budget_bytes = 64ULL * 1024U * 1024U,
     };
     if (!succeeded(g_resources->create(*g_device, *g_cache, *g_plan, ropt))) {
-        report::note("fg_init_res", 0, g_resources->allocation().total());
+        report::note("fg_init", 0, 12);
         return;
     }
 
     g_executor = new backend::Executor();
     if (!succeeded(g_executor->create(*g_device, *g_cache, *g_plan, *g_resources, {}))) {
-        report::note("fg_init", 0, 10);
+        report::note("fg_init", 0, 13);
         return;
     }
 
@@ -317,42 +385,12 @@ void init() noexcept {
     dkCmdBufMakerDefaults(&cbm, g_device->handle());
     g_copy_cmd = dkCmdBufCreate(&cbm);
     if (g_copy_cmd_mem == nullptr || g_copy_cmd == nullptr) {
-        report::note("fg_init", 0, 11);
+        report::note("fg_init", 0, 14);
         return;
     }
 
-    report::note("fg_init_ok",
-        g_resources->allocation().total() / 1024ULL,
-        (static_cast<std::uint64_t>(g_plan->flow.width) << 32) | g_plan->flow.height);
+    report::note("fg_live_ready", arena_mb, g_generated_image_idx);
     g_ready = true;
-}
-
-[[nodiscard]] bool copy_swapchain_to_history(
-    const std::uint32_t swap_idx, const std::uint32_t hist_idx, std::uint64_t& out_us) noexcept {
-    const DkImage* const dst = g_resources->image(hist_idx);
-    if (dst == nullptr || !g_swapchain[swap_idx].valid) {
-        return false;
-    }
-    const std::uint64_t t0 = armGetSystemTick();
-    dkCmdBufClear(g_copy_cmd);
-    dkCmdBufAddMemory(g_copy_cmd, g_copy_cmd_mem, 0, DK_MEMBLOCK_ALIGNMENT);
-    DkImageView src_view;
-    dkImageViewDefaults(&src_view, &g_swapchain[swap_idx].image);
-    DkImageView dst_view;
-    dkImageViewDefaults(&dst_view, dst);
-    const DkImageRect src_rect{0, 0, 0,
-        g_swapchain[swap_idx].layout.width, g_swapchain[swap_idx].layout.height, 1};
-    const DkImageRect dst_rect{0, 0, 0, fg_width, fg_height, 1};
-    dkCmdBufBlitImage(
-        g_copy_cmd, &src_view, &src_rect, &dst_view, &dst_rect, DkBlitFlag_FilterLinear, 0);
-    const DkCmdList list = dkCmdBufFinishList(g_copy_cmd);
-    if (list == 0) {
-        return false;
-    }
-    dkQueueSubmitCommands(g_device->queue(), list);
-    dkQueueWaitIdle(g_device->queue());
-    out_us = ticks_to_us(armGetSystemTick() - t0);
-    return !dkQueueIsInErrorState(g_device->queue());
 }
 
 } // namespace
@@ -391,49 +429,95 @@ void register_swapchain(
     }
 }
 
-void on_present(
-    void* const queue, void (*const queue_finish)(void*), const std::uint32_t texture_index) noexcept {
-    if (!g_preloaded || g_swapchain_count < max_swapchain) {
-        return;
+bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) noexcept {
+    if (!g_preloaded || g_swapchain_count < max_swapchain || texture_index >= g_swapchain_count) {
+        return false;
     }
     if (!g_init_attempted) {
-        // Let the game settle for a couple frames before allocating the arena.
-        if (++g_frame < 60U) {
-            return;
+        if (++g_warmup_frames < 60U) {
+            return false;
         }
         init();
-        return;
+        return false;
     }
-    if (!g_ready || g_bench_done >= bench_frames || texture_index >= g_swapchain_count) {
-        return;
-    }
-
-    std::uint64_t fin_us = 0;
-    if (queue_finish != nullptr && queue != nullptr) {
-        const std::uint64_t tf = armGetSystemTick();
-        queue_finish(queue);
-        fin_us = ticks_to_us(armGetSystemTick() - tf);
+    if (!g_ready || cb.present == nullptr || cb.queue == nullptr || cb.window == nullptr) {
+        return false;
     }
 
-    std::uint64_t copy_us = 0;
-    const std::uint32_t hist_slot = g_bench_done & 1U;
-    if (!copy_swapchain_to_history(texture_index, hist_slot, copy_us)) {
-        report::note("fg_copy_fail", texture_index, hist_slot);
-        g_bench_done = bench_frames;
-        return;
+    const std::uint32_t sw = g_swapchain[texture_index].layout.width;
+    const std::uint32_t sh = g_swapchain[texture_index].layout.height;
+    const std::uint32_t hist_slot = g_real_frames & 1U;
+    const DkImage* const hist_dst = g_resources->image(hist_slot);
+    const DkImage* const gen_img = g_resources->image(g_generated_image_idx);
+    if (hist_dst == nullptr || gen_img == nullptr) {
+        return false;
+    }
+
+    // 1. Wait for RDR's GPU work on this real frame to finish.
+    if (cb.queue_finish != nullptr) {
+        cb.queue_finish(cb.queue);
     }
 
     const std::uint64_t t0 = armGetSystemTick();
+
+    // 2. Downscale real frame N (1080p) into LSFG history[hist_slot] (720p).
+    if (!run_copy(&g_swapchain[texture_index].image, hist_dst, sw, sh, fg_width, fg_height, true)) {
+        return false;
+    }
+
+    if (!g_has_prev) {
+        g_has_prev = true;
+        ++g_real_frames;
+        return false;
+    }
+
+    // 3. Back up real frame N (1080p) before overwriting swapchain slot for N-0.5.
+    if (!run_copy(&g_swapchain[texture_index].image, &g_real_image, sw, sh, sw, sh, false)) {
+        return false;
+    }
+
+    // 4. Generate intermediate frame N-0.5 via LSFG (performance 1:4, 720p).
     g_executor->begin();
-    const ErrorCode rec = g_executor->record_chain(*g_schedule, g_bench_done);
+    const ErrorCode rec = g_executor->record_chain(*g_schedule, g_real_frames);
     const ErrorCode run = succeeded(rec) ? g_executor->run() : rec;
     const std::uint64_t lsfg_us = ticks_to_us(armGetSystemTick() - t0);
-    const bool err = dkQueueIsInErrorState(g_device->queue());
+    if (!succeeded(run) || dkQueueIsInErrorState(g_device->queue())) {
+        ++g_real_frames;
+        return false;
+    }
 
-    report::note("fg_720p",
-        (fin_us << 32) | (succeeded(run) && !err ? 1ULL : 0ULL),
-        (copy_us << 32) | (lsfg_us & 0xFFFFFFFFULL));
-    ++g_bench_done;
+    // 5. Wait until we can acquire the next slot for real frame N.
+    int next_idx = -1;
+    bool have_next = false;
+    if (cb.acquire != nullptr && cb.sync != nullptr && cb.sync_wait != nullptr) {
+        // Put generated frame N-0.5 into the current slot and present it first.
+        if (run_copy(gen_img, &g_swapchain[texture_index].image,
+                fg_width, fg_height, sw, sh, true)) {
+            cb.present(cb.queue, cb.window, static_cast<int>(texture_index));
+            if (cb.acquire(cb.window, cb.sync, &next_idx) == 0 && next_idx >= 0
+                && static_cast<std::uint32_t>(next_idx) < g_swapchain_count) {
+                (void)cb.sync_wait(cb.sync, acquire_timeout_ns);
+                if (run_copy(&g_real_image, &g_swapchain[next_idx].image, sw, sh, sw, sh, false)) {
+                    cb.present(cb.queue, cb.window, next_idx);
+                    have_next = true;
+                }
+            }
+        }
+    }
+
+    if (!have_next) {
+        // Fallback: restore real frame N into current slot and let caller present it.
+        (void)run_copy(&g_real_image, &g_swapchain[texture_index].image, sw, sh, sw, sh, false);
+        ++g_real_frames;
+        return false;
+    }
+
+    ++g_real_frames;
+    ++g_generated_frames;
+    if (g_generated_frames == 1U || (g_generated_frames % 120U) == 0U) {
+        report::note("fg_live", g_generated_frames, lsfg_us);
+    }
+    return true;
 }
 
 } // namespace lsfg::plugin::framegen

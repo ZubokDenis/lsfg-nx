@@ -16,7 +16,19 @@ namespace lsfg::plugin::framegen {
 void register_swapchain(
     std::uint32_t index, void* storage, const coexistence::ExternalLayout& layout) noexcept;
 
-// Runs one-time initialization and live GPU benchmarks on the game thread.
-void on_present(void* queue, void (*queue_finish)(void*), std::uint32_t texture_index) noexcept;
+struct PresentCallbacks {
+    void* queue{};
+    void* window{};
+    void (*queue_finish)(void*){};
+    void (*present)(void*, void*, int){};
+    int (*acquire)(void*, void*, int*){};
+    int (*sync_wait)(void*, std::uint64_t){};
+    void* sync{};
+};
+
+// Runs real-time LSFG frame generation and presents (generated, real) on the game thread.
+// Returns true if it already presented texture_index (so the caller should skip original present).
+[[nodiscard]] bool on_present(
+    const PresentCallbacks& cb, std::uint32_t texture_index) noexcept;
 
 } // namespace lsfg::plugin::framegen

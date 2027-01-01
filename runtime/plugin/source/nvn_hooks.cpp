@@ -80,6 +80,7 @@ struct Queries {
     MemoryPoolBuilderGetMemory pool_builder_memory{};
     MemoryPoolBuilderGetSize pool_builder_size{};
     MemoryPoolBuilderGetFlags pool_builder_flags{};
+    SyncInitialize sync_init{};
     WindowGetPresentInterval present_interval{};
     WindowGetNumActiveTextures active_textures{};
     // Which of the above the game's own copy of the API does not export.
@@ -89,6 +90,9 @@ struct Queries {
 
 Options g_options{};
 Queries g_queries{};
+Device* g_nvn_device{};
+alignas(64) std::array<std::uint8_t, 64> g_fg_sync{};
+bool g_fg_sync_ready{};
 BootstrapLoader g_bootstrap{};
 DeviceGetProcAddress g_proc_address{};
 std::atomic<bool> g_engaged{false};
@@ -417,7 +421,8 @@ int window_initialize(Window* const window, const WindowBuilder* const builder) 
 void window_set_present_interval(Window* const window, const int interval) noexcept {
     const auto original
         = chained<WindowSetPresentInterval>(Fn::window_set_present_interval);
-    original(window, interval);
+    const int effective = (g_options.run_framegen && interval > 1) ? 1 : interval;
+    original(window, effective);
 
     const Observe observe;
     ++observe->interval_changes;
@@ -494,6 +499,35 @@ void queue_present_texture(
         }
     }
 
+    if (g_options.run_framegen && texture_index >= 0) {
+        if (!g_fg_sync_ready && g_nvn_device != nullptr && g_queries.sync_init != nullptr) {
+            g_fg_sync_ready = g_queries.sync_init(
+                reinterpret_cast<Sync*>(g_fg_sync.data()), g_nvn_device) != 0;
+        }
+        const auto original_present = chained<QueuePresentTexture>(Fn::queue_present_texture);
+        const auto original_finish = chained<QueueFinish>(Fn::queue_finish);
+        const auto original_acquire = chained<WindowAcquireTexture>(Fn::window_acquire_texture);
+        const auto original_wait = chained<SyncWait>(Fn::sync_wait);
+        const auto set_interval = chained<WindowSetPresentInterval>(Fn::window_set_present_interval);
+        if (set_interval != nullptr && g_queries.present_interval != nullptr
+            && g_queries.present_interval(window) > 1) {
+            set_interval(window, 1);
+        }
+        const framegen::PresentCallbacks cb{
+            .queue = queue,
+            .window = window,
+            .queue_finish = reinterpret_cast<void (*)(void*)>(original_finish),
+            .present = reinterpret_cast<void (*)(void*, void*, int)>(original_present),
+            .acquire = reinterpret_cast<int (*)(void*, void*, int*)>(original_acquire),
+            .sync_wait = reinterpret_cast<int (*)(void*, std::uint64_t)>(original_wait),
+            .sync = g_fg_sync_ready ? g_fg_sync.data() : nullptr,
+        };
+        if (framegen::on_present(cb, static_cast<std::uint32_t>(texture_index))) {
+            report::on_present();
+            return;
+        }
+    }
+
     const auto original = chained<QueuePresentTexture>(Fn::queue_present_texture);
     original(queue, window, texture_index);
 
@@ -523,12 +557,6 @@ void queue_present_texture(
                     0);
             }
         }
-    }
-
-    if (g_options.run_framegen && texture_index >= 0) {
-        const auto finish = chained<QueueFinish>(Fn::queue_finish);
-        framegen::on_present(queue, reinterpret_cast<void (*)(void*)>(finish),
-            static_cast<std::uint32_t>(texture_index));
     }
 
     report::on_present();
@@ -647,6 +675,7 @@ void resolve_queries(Device* const device) noexcept {
     resolve(device, "nvnMemoryPoolBuilderGetMemory", g_queries.pool_builder_memory);
     resolve(device, "nvnMemoryPoolBuilderGetSize", g_queries.pool_builder_size);
     resolve(device, "nvnMemoryPoolBuilderGetFlags", g_queries.pool_builder_flags);
+    resolve(device, "nvnSyncInitialize", g_queries.sync_init);
     resolve(device, "nvnWindowGetPresentInterval", g_queries.present_interval);
     resolve(device, "nvnWindowGetNumActiveTextures", g_queries.active_textures);
 
@@ -665,6 +694,7 @@ void* device_get_proc_address(Device* const device, const char* const name) noex
     }
 
     if (!g_queries.attempted && device != nullptr) {
+        g_nvn_device = device;
         resolve_queries(device);
     }
 
