@@ -25,6 +25,9 @@ set(package_commands
     COMMAND "${CMAKE_COMMAND}" -E copy
         "${test_pattern_nro_file}"
         "${sd_package_root}/switch/lsfg-nx/test-pattern.nro"
+    COMMAND "${CMAKE_COMMAND}" -E copy
+        "$<TARGET_FILE:lsfg_plugin>"
+        "${sd_package_root}/switch/lsfg-nx/lsfg-nx.elf"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
         "${PROJECT_SOURCE_DIR}/profiles"
         "${sd_package_root}/SaltySD/plugins/lsfg-nx/profiles"

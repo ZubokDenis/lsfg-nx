@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <utility>
 
 // The overlay is a controller and a status display. It never touches the
@@ -22,6 +23,8 @@ namespace {
 constexpr std::size_t salty_shared_size = 0x1000;
 constexpr const char* log_path = "sdmc:/SaltySD/saltynx_core.log";
 constexpr const char* fg_config_path = "sdmc:/switch/lsfg-nx/fg_config.txt";
+constexpr const char* fg_flag_path = "sdmc:/switch/lsfg-nx/fg.flag";
+constexpr const char* template_elf_path = "sdmc:/switch/lsfg-nx/lsfg-nx.elf";
 constexpr std::array<const char*, 5> preset_names{
     "Perf 1:4",
     "Perf 1:3",
@@ -36,6 +39,90 @@ std::uint32_t g_fg_preset{4}; // Quality 1:3
 bool g_fg_active{};
 std::uint32_t g_fg_frame_us{};
 bool g_has_runtime{};
+std::uint64_t g_current_tid{};
+
+[[nodiscard]] std::uint64_t current_app_title_id() {
+    std::uint64_t pid = 0;
+    std::uint64_t tid = 0;
+    if (R_SUCCEEDED(pmdmntInitialize())) {
+        if (R_SUCCEEDED(pmdmntGetApplicationProcessId(&pid)) && pid != 0) {
+            if (R_SUCCEEDED(pminfoInitialize())) {
+                static_cast<void>(pminfoGetProgramId(&tid, pid));
+                pminfoExit();
+            }
+        }
+        pmdmntExit();
+    }
+    return tid;
+}
+
+[[nodiscard]] std::string plugin_path_for(const std::uint64_t tid) {
+    std::array<char, 96> buf{};
+    std::snprintf(buf.data(), buf.size(),
+        "sdmc:/SaltySD/plugins/%016lX/lsfg-nx.elf", tid);
+    return buf.data();
+}
+
+[[nodiscard]] bool file_exists(const std::string& path) {
+    FILE* const f = std::fopen(path.c_str(), "rb");
+    if (f == nullptr) {
+        return false;
+    }
+    std::fclose(f);
+    return true;
+}
+
+[[nodiscard]] bool install_for_title(const std::uint64_t tid) {
+    FILE* const src = std::fopen(template_elf_path, "rb");
+    if (src == nullptr) {
+        return false;
+    }
+
+    std::array<char, 80> dir{};
+    std::snprintf(dir.data(), dir.size(), "sdmc:/SaltySD/plugins/%016lX", tid);
+    mkdir("sdmc:/SaltySD", 0777);
+    mkdir("sdmc:/SaltySD/plugins", 0777);
+    mkdir(dir.data(), 0777);
+
+    const std::string dst_path = plugin_path_for(tid);
+    FILE* const dst = std::fopen(dst_path.c_str(), "wb");
+    if (dst == nullptr) {
+        std::fclose(src);
+        return false;
+    }
+
+    std::array<char, 8192> buf{};
+    bool ok = true;
+    for (;;) {
+        const std::size_t n = std::fread(buf.data(), 1, buf.size(), src);
+        if (n == 0) {
+            break;
+        }
+        if (std::fwrite(buf.data(), 1, n, dst) != n) {
+            ok = false;
+            break;
+        }
+    }
+    std::fflush(dst);
+    std::fclose(dst);
+    std::fclose(src);
+
+    if (ok) {
+        if (!file_exists(fg_flag_path)) {
+            FILE* const fl = std::fopen(fg_flag_path, "wb");
+            if (fl != nullptr) {
+                std::fclose(fl);
+            }
+        }
+    } else {
+        std::remove(dst_path.c_str());
+    }
+    return ok;
+}
+
+[[nodiscard]] bool remove_for_title(const std::uint64_t tid) {
+    return std::remove(plugin_path_for(tid).c_str()) == 0;
+}
 
 void load_fg_config() {
     g_fg_enabled = true;
@@ -258,6 +345,43 @@ public:
         });
         list->addItem(preset);
 
+        list->addItem(new tsl::elm::CategoryHeader("This Game"));
+        if (g_current_tid != 0) {
+            std::array<char, 24> tid_hex{};
+            std::snprintf(tid_hex.data(), tid_hex.size(), "%016lX", g_current_tid);
+            list->addItem(new tsl::elm::ListItem("Title ID", tid_hex.data()));
+
+            const bool installed = file_exists(plugin_path_for(g_current_tid));
+            auto* game_btn = new tsl::elm::ListItem(
+                installed ? "Remove from game" : "Add to this game",
+                installed ? "Installed" : "Not added");
+            game_btn->setClickListener([game_btn](const u64 keys) {
+                if ((keys & HidNpadButton_A) == 0) {
+                    return false;
+                }
+                const bool has_it = file_exists(plugin_path_for(g_current_tid));
+                if (has_it) {
+                    if (remove_for_title(g_current_tid)) {
+                        game_btn->setText("Add to this game");
+                        game_btn->setValue("Restart game");
+                    } else {
+                        game_btn->setValue("Remove failed");
+                    }
+                } else {
+                    if (install_for_title(g_current_tid)) {
+                        game_btn->setText("Remove from game");
+                        game_btn->setValue("Restart game");
+                    } else {
+                        game_btn->setValue("No template");
+                    }
+                }
+                return true;
+            });
+            list->addItem(game_btn);
+        } else {
+            list->addItem(new tsl::elm::ListItem("Game", "None running"));
+        }
+
         list->addItem(new tsl::elm::CategoryHeader("Runtime"));
         const char* state_text = !g_has_runtime
             ? "unavailable"
@@ -282,6 +406,7 @@ public:
 class LsfgOverlay final : public tsl::Overlay {
 public:
     void initServices() override {
+        g_current_tid = current_app_title_id();
         load_fg_config();
         drain_reports();
     }
