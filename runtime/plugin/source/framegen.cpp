@@ -25,11 +25,6 @@
 #include <cstring>
 #include <span>
 
-extern "C" {
-extern char* fake_heap_start;
-extern char* fake_heap_end;
-}
-
 namespace lsfg::plugin::framegen {
 namespace {
 
@@ -104,6 +99,37 @@ DkCmdBuf g_copy_cmd{};
     return true;
 }
 
+// Boot heap for static constructors (__libc_init_array) and small metadata,
+// followed by a private game-thread arena handed to deko3d + std::vector.
+alignas(0x1000) std::uint8_t g_boot_heap[64U * 1024U]{};
+std::size_t g_boot_used{};
+std::uint8_t* g_big_heap{};
+std::size_t g_big_size{};
+std::size_t g_big_used{};
+
+extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
+    if (incr < 0) {
+        return reinterpret_cast<void*>(-1);
+    }
+    const std::size_t need = static_cast<std::size_t>(incr);
+    if (g_big_heap != nullptr) {
+        const std::size_t aligned = (g_big_used + 15U) & ~static_cast<std::size_t>(15U);
+        if (aligned <= g_big_size && need <= g_big_size - aligned) {
+            void* const ptr = g_big_heap + aligned;
+            g_big_used = aligned + need;
+            return ptr;
+        }
+        return reinterpret_cast<void*>(-1);
+    }
+    const std::size_t aligned = (g_boot_used + 15U) & ~static_cast<std::size_t>(15U);
+    if (aligned <= sizeof(g_boot_heap) && need <= sizeof(g_boot_heap) - aligned) {
+        void* const ptr = g_boot_heap + aligned;
+        g_boot_used = aligned + need;
+        return ptr;
+    }
+    return reinterpret_cast<void*>(-1);
+}
+
 [[nodiscard]] bool grow_plugin_heap(std::uint64_t& out_mb) noexcept {
     const auto alloc_fn = reinterpret_cast<AlignedAllocFn>(
         SaltySDCore_FindSymbolBuiltin("aligned_alloc"));
@@ -118,8 +144,9 @@ DkCmdBuf g_copy_cmd{};
     for (const std::size_t bytes : candidates) {
         void* const block = alloc_fn(DK_MEMBLOCK_ALIGNMENT, bytes);
         if (block != nullptr) {
-            fake_heap_start = static_cast<char*>(block);
-            fake_heap_end = fake_heap_start + bytes;
+            g_big_heap = static_cast<std::uint8_t*>(block);
+            g_big_size = bytes;
+            g_big_used = 0;
             out_mb = bytes / (1024U * 1024U);
             return true;
         }
