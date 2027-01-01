@@ -100,14 +100,11 @@ void report_coexistence_progress(const coexistence::Stage stage) noexcept {
     report::on_coexistence_progress(coexistence::stage_name(stage));
 }
 
-[[nodiscard]] coexistence::ExternalLayout current_external_layout() noexcept {
-    const Observe observe;
-    const instrument::SwapchainMap& map = observe->swapchain;
-    if (!map.complete() || !map.uniform) {
-        return {};
-    }
+instrument::TextureRecord g_display_texture{};
+std::atomic<bool> g_has_display_texture{false};
 
-    const instrument::TextureRecord& texture = map.textures[0];
+[[nodiscard]] coexistence::ExternalLayout layout_from_record(
+    const instrument::TextureRecord& texture) noexcept {
     return coexistence::ExternalLayout{
         texture.storage_offset,
         texture.storage_size,
@@ -125,6 +122,18 @@ void report_coexistence_progress(const coexistence::Stage stage) noexcept {
         texture.pool_flags,
         texture.storage_class,
     };
+}
+
+[[nodiscard]] coexistence::ExternalLayout current_external_layout() noexcept {
+    const Observe observe;
+    const instrument::SwapchainMap& map = observe->swapchain;
+    if (map.complete() && map.uniform) {
+        return layout_from_record(map.textures[0]);
+    }
+    if (g_has_display_texture.load(std::memory_order_acquire)) {
+        return layout_from_record(g_display_texture);
+    }
+    return {};
 }
 
 void coexistence_worker(void*) {
@@ -255,6 +264,8 @@ int texture_initialize(Texture* const texture, const TextureBuilder* const build
     static std::uint32_t display_logged = 0;
     if ((record.flags & 0x01U) != 0U && display_logged < 1U) {
         ++display_logged;
+        g_display_texture = record;
+        g_has_display_texture.store(true, std::memory_order_release);
         report::note("disp_wh",
             (static_cast<std::uint64_t>(record.width) << 32) | record.height,
             (static_cast<std::uint64_t>(record.depth) << 32) | record.levels);

@@ -26,7 +26,7 @@ constexpr std::size_t program_type_offset = 0;
 constexpr std::size_t per_warp_scratch_offset = 20;
 constexpr std::uint32_t compute_program_type = 5;
 constexpr std::uint32_t paper_mario_texture_format = 37;
-constexpr std::uint32_t paper_mario_texture_flags = 0x0d;
+constexpr std::uint32_t rdr_texture_flags = 0x09;
 constexpr std::uint32_t paper_mario_texture_target = 1;
 constexpr std::uint32_t paper_mario_pool_flags = 0xa1;
 constexpr std::uint32_t paper_mario_storage_class
@@ -123,10 +123,10 @@ void release(void* /*user*/, void* /*memory*/) {
     const DkDevice device, const ExternalLayout& external, DkImageLayout& out) noexcept {
     if (!external.valid()
         || external.format != paper_mario_texture_format
-        || external.flags != paper_mario_texture_flags
+        || (external.flags != rdr_texture_flags && external.flags != 0x0dU)
         || external.target != paper_mario_texture_target
         || external.pool_flags != paper_mario_pool_flags
-        || external.storage_class != paper_mario_storage_class
+        || (external.storage_class != paper_mario_storage_class && external.storage_class != 0x1dbU)
         || external.depth != 1
         || external.levels != 1
         || external.samples != 0
@@ -141,7 +141,7 @@ void release(void* /*user*/, void* /*memory*/) {
     maker.flags = DkImageFlags_HwCompression
         | DkImageFlags_UsageRender
         | DkImageFlags_UsagePresent
-        | DkImageFlags_Usage2DEngine;
+        | ((external.flags & 0x04U) != 0U ? DkImageFlags_Usage2DEngine : 0U);
     maker.format = DkImageFormat_RGBA8_Unorm;
     maker.msMode = DkMsMode_1x;
     maker.dimensions[0] = external.width;
