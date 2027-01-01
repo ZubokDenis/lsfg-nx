@@ -20,6 +20,8 @@ void configure(
 
 void on_install(ErrorCode result) noexcept;
 
+void note(const char* message, std::uint64_t a = 0, std::uint64_t b = 0) noexcept;
+
 void on_queries_resolved(std::uint32_t missing) noexcept;
 
 void on_coexistence_started() noexcept;

@@ -545,9 +545,14 @@ void resolve_queries(Device* const device) noexcept {
 }
 
 void* device_get_proc_address(Device* const device, const char* const name) noexcept {
+    static std::atomic<bool> logged_gdpa{false};
     void* const address = g_proc_address(device, name);
     if (name == nullptr) {
         return address;
+    }
+
+    if (!logged_gdpa.exchange(true, std::memory_order_relaxed)) {
+        report::note("gdpa first hit", handle_of(device), handle_of(address));
     }
 
     if (!g_queries.attempted && device != nullptr) {
@@ -578,8 +583,14 @@ void* device_get_proc_address(Device* const device, const char* const name) noex
 }
 
 void* bootstrap_loader(const char* const name) noexcept {
+    static std::atomic<bool> logged_boot{false};
     void* const address = g_bootstrap(name);
     g_engaged.store(true, std::memory_order_release);
+
+    if (!logged_boot.exchange(true, std::memory_order_relaxed)) {
+        report::note("bootstrap first hit", handle_of(address),
+            name != nullptr && std::strcmp(name, proc_address_name) == 0 ? 1ULL : 0ULL);
+    }
 
     if (name == nullptr || address == nullptr || std::strcmp(name, proc_address_name) != 0) {
         return address;
@@ -616,6 +627,9 @@ ErrorCode install(const Options& options) noexcept {
 
     g_bootstrap = reinterpret_cast<BootstrapLoader>(current);
     imports::redirect(sites, reinterpret_cast<void*>(&bootstrap_loader));
+    report::note("bootstrap hooked",
+        reinterpret_cast<std::uintptr_t>(sites.entries[0].slot),
+        reinterpret_cast<std::uintptr_t>(current));
     return ErrorCode::ok;
 }
 

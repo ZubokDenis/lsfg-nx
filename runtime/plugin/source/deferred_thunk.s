@@ -16,6 +16,7 @@ lsfg_plugin_deferred_thunk_\index:
 .endm
 
 lsfg_deferred_thunk 0
+lsfg_deferred_thunk 1
 
 .type lsfg_plugin_deferred_common, %function
 lsfg_plugin_deferred_common:

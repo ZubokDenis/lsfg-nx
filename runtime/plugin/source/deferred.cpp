@@ -18,6 +18,7 @@
 extern "C" {
 
 void lsfg_plugin_deferred_thunk_0();
+void lsfg_plugin_deferred_thunk_1();
 
 void* lsfg_plugin_deferred_enter(std::uint32_t index);
 
@@ -33,8 +34,9 @@ struct Trigger {
     void* original{};
 };
 
-std::array<Trigger, 1> g_triggers{
-    Trigger{"_ZN2nn2vi10InitializeEv", &lsfg_plugin_deferred_thunk_0},
+std::array<Trigger, 2> g_triggers{
+    Trigger{"_ZN2nn2oe10InitializeEv", &lsfg_plugin_deferred_thunk_0},
+    Trigger{"_ZN2nn2vi10InitializeEv", &lsfg_plugin_deferred_thunk_1},
 };
 
 std::atomic<bool> g_fired{false};

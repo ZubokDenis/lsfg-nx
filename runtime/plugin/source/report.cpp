@@ -217,6 +217,14 @@ void on_install(const ErrorCode result) noexcept {
         error_name(result).data());
 }
 
+void note(const char* const message, const std::uint64_t a, const std::uint64_t b) noexcept {
+    Session session;
+    if (!session) {
+        return;
+    }
+    session.print("lsfg-nx: %s a=0x%lx b=0x%lx\n", message, a, b);
+}
+
 void on_queries_resolved(const std::uint32_t missing) noexcept {
     Session session;
     if (!session) {
