@@ -206,6 +206,29 @@ void configure(const bool enabled, const bool verbose,
     g_period.store(enabled ? presents_between_reports : 0, std::memory_order_relaxed);
 }
 
+void init_fg_control(const bool enabled, const std::uint32_t preset) noexcept {
+    if (g_shared_reports != nullptr) {
+        g_shared_reports->live_fg_enabled = enabled ? 1U : 0U;
+        g_shared_reports->live_preset = preset;
+        g_shared_reports->live_fg_active = 0U;
+        g_shared_reports->live_frame_us = 0U;
+    }
+}
+
+bool fg_live_enabled() noexcept {
+    if (g_shared_reports == nullptr) {
+        return true;
+    }
+    return g_shared_reports->live_fg_enabled != 0U;
+}
+
+void set_fg_status(const bool active, const std::uint32_t frame_us) noexcept {
+    if (g_shared_reports != nullptr) {
+        g_shared_reports->live_fg_active = active ? 1U : 0U;
+        g_shared_reports->live_frame_us = frame_us;
+    }
+}
+
 void on_install(const ErrorCode result) noexcept {
     Session session;
     if (!session) {

@@ -24,14 +24,22 @@
 #include <cstdio>
 #include <cstring>
 #include <span>
+#include <string_view>
 
 namespace lsfg::plugin::framegen {
 namespace {
 
-constexpr const char* cache_dir
-    = "sdmc:/switch/lsfg-nx/cache/159d4b9a4c44fecd937bc68ad6ec69cf454dc47174af274a53965e69e4f6e326";
+constexpr std::array<const char*, 5> preset_dirs{
+    "sdmc:/switch/lsfg-nx/cache/159d4b9a4c44fecd937bc68ad6ec69cf454dc47174af274a53965e69e4f6e326", // Perf 1:4
+    "sdmc:/switch/lsfg-nx/cache/cdac4d735b988942699824e49da637e1bb3cc5ae8547a509b0f35e0baa226a7a", // Perf 1:3
+    "sdmc:/switch/lsfg-nx/cache/0c23001cf4023e3ec45641b05de6c1935a1ae17ad8290e3116e981ca95e1f83c", // Perf 1:2
+    "sdmc:/switch/lsfg-nx/cache/89be08473848a2b0acb1cef9637911cc0d5bd5e17772073009a7ec19b5fc7f2f", // Quality 1:4
+    "sdmc:/switch/lsfg-nx/cache/8592abc1ce6f7fbaacfa6596906a5d605e90e595af51fbc94706bd941a2e5a66", // Quality 1:3
+};
+constexpr const char* fg_config_path = "sdmc:/switch/lsfg-nx/fg_config.txt";
+constexpr std::uint32_t default_preset = 4; // Quality 1:3
 constexpr std::uint32_t module_count = 25;
-constexpr std::size_t blob_capacity = 192U * 1024U;
+constexpr std::size_t blob_capacity = 368U * 1024U;
 constexpr std::uint32_t max_swapchain = 3;
 constexpr std::uint32_t fg_width = 1280;
 constexpr std::uint32_t fg_height = 720;
@@ -42,18 +50,20 @@ using AlignedAllocFn = void* (*)(std::size_t, std::size_t);
 
 // Boot heap for static constructors (__libc_init_array) and small metadata,
 // followed by a private game-thread arena handed to deko3d + std::vector.
-alignas(0x1000) std::uint8_t g_boot_heap[64U * 1024U]{};
+alignas(0x1000) std::uint8_t g_boot_heap[48U * 1024U]{};
 std::size_t g_boot_used{};
 std::uint8_t* g_big_heap{};
 std::size_t g_big_size{};
 std::size_t g_big_used{};
 
-// Preloaded performance 1:4 cache bytes (manifest + 25 DKSH modules).
+// Preloaded cache bytes (manifest + 25 DKSH modules).
 std::array<std::uint8_t, blob_capacity> g_blob{};
 std::size_t g_manifest_size{};
 std::array<std::size_t, module_count> g_mod_offset{};
 std::array<std::size_t, module_count> g_mod_size{};
 bool g_preloaded{};
+bool g_start_enabled{true};
+std::uint32_t g_preset{default_preset};
 
 struct SwapchainSlot {
     void* storage{};
@@ -164,6 +174,21 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
     return false;
 }
 
+[[nodiscard]] DkImageFormat dk_format_for_nvn(const std::uint32_t nvn_format) noexcept {
+    switch (nvn_format) {
+    case 56U: // NVN_FORMAT_RGBA8_SRGB
+        return DkImageFormat_RGBA8_Unorm_sRGB;
+    case 58U: // NVN_FORMAT_BGRA8
+        return DkImageFormat_BGRA8_Unorm;
+    case 60U: // NVN_FORMAT_BGRA8_SRGB
+        return DkImageFormat_BGRA8_Unorm_sRGB;
+    case 38U: // NVN_FORMAT_RGBX8
+        return DkImageFormat_RGBX8_Unorm;
+    default:
+        return DkImageFormat_RGBA8_Unorm;
+    }
+}
+
 [[nodiscard]] bool wrap_swapchain(const DkDevice device) noexcept {
     for (std::uint32_t i = 0; i < g_swapchain_count; ++i) {
         SwapchainSlot& slot = g_swapchain[i];
@@ -177,7 +202,7 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
             | DkImageFlags_UsageRender
             | DkImageFlags_UsagePresent
             | DkImageFlags_Usage2DEngine;
-        maker.format = DkImageFormat_RGBA8_Unorm;
+        maker.format = dk_format_for_nvn(slot.layout.format);
         maker.msMode = DkMsMode_1x;
         maker.dimensions[0] = slot.layout.width;
         maker.dimensions[1] = slot.layout.height;
@@ -397,7 +422,37 @@ void init() noexcept {
 
 } // namespace
 
+void load_config() noexcept {
+    g_start_enabled = true;
+    g_preset = default_preset;
+
+    FILE* const file = SaltySDCore_fopen(fg_config_path, "rb");
+    if (file == nullptr) {
+        return;
+    }
+    std::array<char, 128> text{};
+    const std::size_t n = SaltySDCore_fread(text.data(), 1, text.size() - 1U, file);
+    SaltySDCore_fclose(file);
+    text[n] = '\0';
+
+    const std::string_view view{text.data(), n};
+    if (const std::size_t pos = view.find("enabled="); pos != std::string_view::npos) {
+        const char ch = view[pos + 8U];
+        g_start_enabled = (ch != '0');
+    }
+    if (const std::size_t pos = view.find("preset="); pos != std::string_view::npos) {
+        const char ch = view[pos + 7U];
+        if (ch >= '0' && ch <= '4') {
+            g_preset = static_cast<std::uint32_t>(ch - '0');
+        }
+    }
+}
+
 bool preload() noexcept {
+    load_config();
+    report::init_fg_control(g_start_enabled, g_preset);
+
+    const char* const cache_dir = preset_dirs[g_preset];
     std::size_t cursor = 0;
     std::array<char, 200> path{};
     std::snprintf(path.data(), path.size(), "%s/manifest.bin", cache_dir);
@@ -414,8 +469,10 @@ bool preload() noexcept {
         }
     }
     g_preloaded = true;
-    SaltySDCore_printf("lsfg-nx: fg preloaded %lu bytes (perf 1:4)\n",
-        static_cast<unsigned long>(cursor));
+    SaltySDCore_printf("lsfg-nx: fg preloaded %lu bytes (preset=%u enabled=%u)\n",
+        static_cast<unsigned long>(cursor),
+        static_cast<unsigned>(g_preset),
+        g_start_enabled ? 1U : 0U);
     return true;
 }
 
@@ -443,6 +500,13 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
         return false;
     }
     if (!g_ready || cb.present == nullptr || cb.queue == nullptr || cb.window == nullptr) {
+        return false;
+    }
+
+    // Live On/Off switch controlled from the Ultrahand overlay.
+    if (!report::fg_live_enabled()) {
+        g_has_prev = false;
+        report::set_fg_status(false, 0);
         return false;
     }
 
@@ -516,6 +580,7 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
 
     ++g_real_frames;
     ++g_generated_frames;
+    report::set_fg_status(true, static_cast<std::uint32_t>(lsfg_us));
     if (g_generated_frames == 1U || (g_generated_frames % 120U) == 0U) {
         report::note("fg_live", g_generated_frames, lsfg_us);
     }

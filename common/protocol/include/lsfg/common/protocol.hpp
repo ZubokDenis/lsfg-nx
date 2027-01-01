@@ -18,7 +18,7 @@ inline constexpr std::uint32_t abi_version = 2;
 inline constexpr std::size_t message_capacity = 96;
 inline constexpr std::uint64_t report_magic = 0x4c53464752455054;
 inline constexpr std::size_t report_line_capacity = 192;
-inline constexpr std::size_t report_slot_count = 18;
+inline constexpr std::size_t report_slot_count = 17;
 
 enum class GenerationMode : std::uint8_t {
     off = 0,
@@ -134,13 +134,19 @@ struct alignas(8) ReportBlock {
     std::uint64_t read_sequence{};
     std::uint64_t dropped{};
 
+    // Live framegen control & telemetry shared between overlay and runtime.
+    std::uint32_t live_fg_enabled{1};
+    std::uint32_t live_preset{4};
+    std::uint32_t live_fg_active{};
+    std::uint32_t live_frame_us{};
+
     std::array<ReportSlot, report_slot_count> slots{};
 };
 
 static_assert(sizeof(ControlBlock) == 32);
 static_assert(sizeof(StatusBlock) == 208);
 static_assert(sizeof(ReportSlot) == 200);
-static_assert(sizeof(ReportBlock) == 3648);
+static_assert(sizeof(ReportBlock) == 3464);
 static_assert(alignof(ControlBlock) == 8);
 static_assert(alignof(StatusBlock) == 8);
 static_assert(alignof(ReportBlock) == 8);

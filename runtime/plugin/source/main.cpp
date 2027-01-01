@@ -170,34 +170,38 @@ int main() {
         build_id);
 
     const lsfg::ErrorCode loaded = load_profile(title_id);
+    const bool fg_flag = flag_present(framegen_flag);
     if (!lsfg::succeeded(loaded)) {
+        if (!fg_flag) {
+            SaltySDCore_printf(
+                "lsfg-nx: no usable profile for this title (%s), staying out of the way\n",
+                lsfg::error_name(loaded).data());
+            return 0;
+        }
+        SaltySDCore_printf("lsfg-nx: universal fg mode for tid=%016lX\n", title_id);
+    } else {
+        const bool permissive = fg_flag || flag_present(permissive_flag);
+        const auto targeting = permissive ? lsfg::profile::Targeting::permissive
+                                          : lsfg::profile::Targeting::strict;
+
+        const lsfg::ErrorCode allowed
+            = lsfg::profile::check(g_profile, title_id, build_id, targeting);
+        if (!lsfg::succeeded(allowed)) {
+            SaltySDCore_printf(
+                "lsfg-nx: %s refused this build (%s), staying out of the way\n",
+                permissive ? "permissive targeting" : "strict targeting",
+                lsfg::error_name(allowed).data());
+            return 0;
+        }
+
         SaltySDCore_printf(
-            "lsfg-nx: no usable profile for this title (%s), staying out of the way\n",
-            lsfg::error_name(loaded).data());
-        return 0;
+            "lsfg-nx: %s allowed, %u recorded builds, generation %s\n",
+            g_profile.name.data(),
+            static_cast<unsigned>(g_profile.build_count),
+            g_profile.supported ? "supported" : "unsupported");
     }
 
-    const bool permissive = flag_present(permissive_flag);
-    const auto targeting = permissive ? lsfg::profile::Targeting::permissive
-                                      : lsfg::profile::Targeting::strict;
-
-    const lsfg::ErrorCode allowed
-        = lsfg::profile::check(g_profile, title_id, build_id, targeting);
-    if (!lsfg::succeeded(allowed)) {
-        SaltySDCore_printf(
-            "lsfg-nx: %s refused this build (%s), staying out of the way\n",
-            permissive ? "permissive targeting" : "strict targeting",
-            lsfg::error_name(allowed).data());
-        return 0;
-    }
-
-    SaltySDCore_printf(
-        "lsfg-nx: %s allowed, %u recorded builds, generation %s\n",
-        g_profile.name.data(),
-        static_cast<unsigned>(g_profile.build_count),
-        g_profile.supported ? "supported" : "unsupported");
-
-    g_reporting_enabled = flag_present(log_flag);
+    g_reporting_enabled = flag_present(log_flag) || fg_flag;
     g_verbose_trace = flag_present(trace_flag);
 
     if (g_reporting_enabled && !lsfg::plugin::report::prepare_shared_transport()) {
@@ -207,7 +211,7 @@ int main() {
         SaltySDCore_printf("lsfg-nx: shared report transport ready\n");
     }
 
-    g_run_framegen = flag_present(framegen_flag) && lsfg::plugin::framegen::preload();
+    g_run_framegen = fg_flag && lsfg::plugin::framegen::preload();
     g_run_coexistence_probe = !g_run_framegen && g_reporting_enabled && flag_present(coexistence_flag);
     if (g_run_coexistence_probe || g_run_framegen) {
         const lsfg::plugin::nv_session::ArmResult capture

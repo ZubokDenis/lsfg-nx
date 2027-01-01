@@ -18,6 +18,10 @@ namespace lsfg::plugin::report {
 void configure(
     bool enabled, bool verbose, std::uint32_t presents_between_reports) noexcept;
 
+void init_fg_control(bool enabled, std::uint32_t preset) noexcept;
+[[nodiscard]] bool fg_live_enabled() noexcept;
+void set_fg_status(bool active, std::uint32_t frame_us) noexcept;
+
 void on_install(ErrorCode result) noexcept;
 
 void note(const char* message, std::uint64_t a = 0, std::uint64_t b = 0) noexcept;

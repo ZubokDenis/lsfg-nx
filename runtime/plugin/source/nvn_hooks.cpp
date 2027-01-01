@@ -119,7 +119,7 @@ struct PoolBacking {
     std::uint32_t flags{};
 };
 
-std::array<PoolBacking, 16> g_pool_backings{};
+std::array<PoolBacking, 64> g_pool_backings{};
 std::size_t g_pool_backing_count{};
 void* g_display_storage{};
 std::atomic<bool> g_has_display_storage{false};
@@ -259,7 +259,7 @@ int memory_pool_initialize(
     void* const storage
         = g_queries.pool_builder_memory != nullptr ? g_queries.pool_builder_memory(builder) : nullptr;
 
-    if (size == 0x870000U && g_pool_backing_count < g_pool_backings.size()) {
+    if (size >= 0x380000U && storage != nullptr && g_pool_backing_count < g_pool_backings.size()) {
         g_pool_backings[g_pool_backing_count++]
             = PoolBacking{handle_of(pool), storage, size, flags};
     }
@@ -433,7 +433,8 @@ int window_initialize(Window* const window, const WindowBuilder* const builder) 
 void window_set_present_interval(Window* const window, const int interval) noexcept {
     const auto original
         = chained<WindowSetPresentInterval>(Fn::window_set_present_interval);
-    const int effective = (g_options.run_framegen && interval > 1) ? 1 : interval;
+    const bool fg_on = g_options.run_framegen && report::fg_live_enabled();
+    const int effective = (fg_on && interval > 1) ? 1 : interval;
     original(window, effective);
 
     const Observe observe;
@@ -521,9 +522,12 @@ void queue_present_texture(
         const auto original_acquire = chained<WindowAcquireTexture>(Fn::window_acquire_texture);
         const auto original_wait = chained<SyncWait>(Fn::sync_wait);
         const auto set_interval = chained<WindowSetPresentInterval>(Fn::window_set_present_interval);
-        if (set_interval != nullptr && g_queries.present_interval != nullptr
-            && g_queries.present_interval(window) > 1) {
-            set_interval(window, 1);
+        const bool fg_on = report::fg_live_enabled();
+        if (set_interval != nullptr && g_queries.present_interval != nullptr) {
+            const int target_interval = fg_on ? 1 : 2;
+            if (g_queries.present_interval(window) != target_interval) {
+                set_interval(window, target_interval);
+            }
         }
         const framegen::PresentCallbacks cb{
             .queue = queue,
