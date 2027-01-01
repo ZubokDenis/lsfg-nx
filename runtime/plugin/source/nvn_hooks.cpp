@@ -89,7 +89,7 @@ DeviceGetProcAddress g_proc_address{};
 std::atomic<bool> g_engaged{false};
 std::atomic<bool> g_coexistence_ran{false};
 
-constexpr std::size_t coexistence_stack_size = 128U * 1024U;
+constexpr std::size_t coexistence_stack_size = 64U * 1024U;
 constexpr std::size_t newlib_reent_tls_offset = 0x1f0;
 constexpr std::int64_t coexistence_start_delay_ns = 1'000'000'000LL;
 

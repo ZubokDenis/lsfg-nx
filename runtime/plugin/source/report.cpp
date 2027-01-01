@@ -9,6 +9,7 @@
 
 #include <switch.h>
 
+#include <saltysd_core.h>
 #include <saltysd_ipc.h>
 
 #define NANOPRINTF_IMPLEMENTATION
@@ -51,6 +52,17 @@ void unlock_reports() noexcept {
     g_report_lock.clear(std::memory_order_release);
 }
 
+constexpr const char* report_file_path = "sdmc:/switch/lsfg-nx/report.txt";
+
+void append_report_file(const std::string_view text) noexcept {
+    FILE* const file = SaltySDCore_fopen(report_file_path, "ab");
+    if (file == nullptr) {
+        return;
+    }
+    (void)SaltySDCore_fwrite(text.data(), 1, text.size(), file);
+    (void)SaltySDCore_fclose(file);
+}
+
 class Session {
 public:
     Session() noexcept {
@@ -59,7 +71,7 @@ public:
         }
         lock_reports();
         locked_ = true;
-        writable_ = g_shared_reports != nullptr;
+        writable_ = true;
     }
 
     ~Session() {
@@ -81,7 +93,11 @@ public:
         }
         const std::size_t length
             = std::min(static_cast<std::size_t>(required), text.size() - 1);
-        (void)protocol::push_report(*g_shared_reports, {text.data(), length});
+        const std::string_view view{text.data(), length};
+        if (g_shared_reports != nullptr) {
+            (void)protocol::push_report(*g_shared_reports, view);
+        }
+        append_report_file(view);
     }
 
 private:
