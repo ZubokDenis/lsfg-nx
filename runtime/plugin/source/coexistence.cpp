@@ -18,7 +18,7 @@
 namespace lsfg::plugin::coexistence {
 namespace {
 
-constexpr std::size_t arena_capacity = 256U * 1024U;
+constexpr std::size_t arena_capacity = 512U * 1024U;
 constexpr std::uint32_t command_memory_size = DK_MEMBLOCK_ALIGNMENT;
 constexpr std::int64_t completion_timeout_ns = 2'000'000'000LL;
 constexpr std::size_t program_header_size = 64;
