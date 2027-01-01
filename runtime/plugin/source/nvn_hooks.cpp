@@ -68,6 +68,7 @@ struct Queries {
     TextureBuilderGetInt samples{};
     TextureBuilderGetInt format{};
     TextureBuilderGetInt flags{};
+    TextureBuilderSetFlags set_flags{};
     TextureBuilderGetInt target{};
     TextureBuilderGetStride stride{};
     TextureBuilderGetSize alignment{};
@@ -266,6 +267,17 @@ int memory_pool_initialize(
 }
 
 int texture_initialize(Texture* const texture, const TextureBuilder* const builder) noexcept {
+    // Strip NVN_TEXTURE_FLAGS_COMPRESSIBLE (0x08) on DISPLAY swapchain textures
+    // when framegen is active so both NVN and deko3d share uncompressed
+    // block-linear pixels (Generic_16BX2) with zero compbits mismatch.
+    if (g_options.run_framegen && builder != nullptr
+        && g_queries.flags != nullptr && g_queries.set_flags != nullptr) {
+        const int orig_flags = g_queries.flags(builder);
+        if ((orig_flags & 0x01) != 0 && (orig_flags & 0x08) != 0) {
+            g_queries.set_flags(const_cast<TextureBuilder*>(builder), orig_flags & ~0x08);
+        }
+    }
+
     const auto original = chained<TextureInitialize>(Fn::texture_initialize);
     const int result = original(texture, builder);
     if (result == 0 || builder == nullptr) {
@@ -663,6 +675,7 @@ void resolve_queries(Device* const device) noexcept {
     resolve(device, "nvnTextureBuilderGetSamples", g_queries.samples);
     resolve(device, "nvnTextureBuilderGetFormat", g_queries.format);
     resolve(device, "nvnTextureBuilderGetFlags", g_queries.flags);
+    resolve(device, "nvnTextureBuilderSetFlags", g_queries.set_flags);
     resolve(device, "nvnTextureBuilderGetTarget", g_queries.target);
     resolve(device, "nvnTextureBuilderGetStride", g_queries.stride);
     resolve(device, "nvnTextureBuilderGetStorageAlignment", g_queries.alignment);

@@ -27,6 +27,7 @@ using TextureBuilderGetPool = MemoryPool* (*)(const TextureBuilder* builder);
 using TextureBuilderGetOffset = std::int64_t (*)(const TextureBuilder* builder);
 using TextureBuilderGetSize = std::size_t (*)(const TextureBuilder* builder);
 using TextureBuilderGetInt = int (*)(const TextureBuilder* builder);
+using TextureBuilderSetFlags = void (*)(TextureBuilder* builder, int flags);
 using TextureBuilderGetStride = std::int64_t (*)(const TextureBuilder* builder);
 using TextureGetAddress = std::uint64_t (*)(const Texture* texture);
 

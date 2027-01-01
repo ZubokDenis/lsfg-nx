@@ -173,10 +173,10 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
         DkImageLayoutMaker maker;
         dkImageLayoutMakerDefaults(&maker, device);
         maker.type = DkImageType_2D;
-        maker.flags = DkImageFlags_HwCompression
+        maker.flags = ((slot.layout.flags & 0x08U) != 0U ? DkImageFlags_HwCompression : 0U)
             | DkImageFlags_UsageRender
             | DkImageFlags_UsagePresent
-            | ((slot.layout.flags & 0x04U) != 0U ? DkImageFlags_Usage2DEngine : 0U);
+            | DkImageFlags_Usage2DEngine;
         maker.format = DkImageFormat_RGBA8_Unorm;
         maker.msMode = DkMsMode_1x;
         maker.dimensions[0] = slot.layout.width;
@@ -246,6 +246,7 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
     const bool blit) noexcept {
     dkCmdBufClear(g_copy_cmd);
     dkCmdBufAddMemory(g_copy_cmd, g_copy_cmd_mem, 0, DK_MEMBLOCK_ALIGNMENT);
+    dkCmdBufBarrier(g_copy_cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
     DkImageView sv;
     dkImageViewDefaults(&sv, src);
     DkImageView dv;
@@ -257,6 +258,7 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
     } else {
         dkCmdBufCopyImage(g_copy_cmd, &sv, &sr, &dv, &dr, 0);
     }
+    dkCmdBufBarrier(g_copy_cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
     const DkCmdList list = dkCmdBufFinishList(g_copy_cmd);
     if (list == 0) {
         return false;
