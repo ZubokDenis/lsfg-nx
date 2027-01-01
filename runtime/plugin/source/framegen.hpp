@@ -17,6 +17,6 @@ void register_swapchain(
     std::uint32_t index, void* storage, const coexistence::ExternalLayout& layout) noexcept;
 
 // Runs one-time initialization and live GPU benchmarks on the game thread.
-void on_present(std::uint32_t texture_index) noexcept;
+void on_present(void* queue, void (*queue_finish)(void*), std::uint32_t texture_index) noexcept;
 
 } // namespace lsfg::plugin::framegen

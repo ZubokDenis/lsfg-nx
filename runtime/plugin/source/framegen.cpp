@@ -199,6 +199,9 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
     return g_swapchain_count >= 2;
 }
 
+constexpr std::uint32_t fg_width = 1280;
+constexpr std::uint32_t fg_height = 720;
+
 void init() noexcept {
     g_init_attempted = true;
     if (!g_preloaded) {
@@ -230,10 +233,7 @@ void init() noexcept {
         return;
     }
 
-    const graph::Extent extent{
-        .width = g_swapchain[0].layout.width,
-        .height = g_swapchain[0].layout.height,
-    };
+    const graph::Extent extent{.width = fg_width, .height = fg_height};
     const backend::Request req{
         .config = g_cache->graph.config,
         .precision = cache::Precision::high,
@@ -254,11 +254,35 @@ void init() noexcept {
         return;
     }
 
+    DkDeviceMaker dm;
+    dkDeviceMakerDefaults(&dm);
+    DkDevice dk_dev = dkDeviceCreate(&dm);
+    if (dk_dev == nullptr) {
+        report::note("fg_init", 0, 7);
+        return;
+    }
+
+    DkQueueMaker qm;
+    dkQueueMakerDefaults(&qm, dk_dev);
+    qm.flags = DkQueueFlags_Graphics | DkQueueFlags_Compute | DkQueueFlags_MediumPrio | DkQueueFlags_DisableZcull;
+    qm.commandMemorySize = DK_QUEUE_MIN_CMDMEM_SIZE;
+    qm.flushThreshold = DK_QUEUE_MIN_CMDMEM_SIZE / 8U;
+    if (g_plan->max_scratch_bytes_per_warp != 0) {
+        constexpr std::uint32_t alignment = DK_PER_WARP_SCRATCH_MEM_ALIGNMENT;
+        qm.perWarpScratchMemorySize
+            = (g_plan->max_scratch_bytes_per_warp + alignment - 1U) & ~(alignment - 1U);
+    }
+    DkQueue dk_q = dkQueueCreate(&qm);
+    if (dk_q == nullptr) {
+        dkDeviceDestroy(dk_dev);
+        report::note("fg_init", 0, 7);
+        return;
+    }
+
     g_device = new backend::Device();
-    const backend::DeviceOptions dopt{
-        .per_warp_scratch_bytes = g_plan->max_scratch_bytes_per_warp,
-    };
-    if (!succeeded(g_device->create(dopt))) {
+    if (!succeeded(g_device->adopt(dk_dev, dk_q))) {
+        dkQueueDestroy(dk_q);
+        dkDeviceDestroy(dk_dev);
         report::note("fg_init", 0, 7);
         return;
     }
@@ -318,8 +342,9 @@ void init() noexcept {
     dkImageViewDefaults(&dst_view, dst);
     const DkImageRect src_rect{0, 0, 0,
         g_swapchain[swap_idx].layout.width, g_swapchain[swap_idx].layout.height, 1};
-    const DkImageRect dst_rect = src_rect;
-    dkCmdBufCopyImage(g_copy_cmd, &src_view, &src_rect, &dst_view, &dst_rect, 0);
+    const DkImageRect dst_rect{0, 0, 0, fg_width, fg_height, 1};
+    dkCmdBufBlitImage(
+        g_copy_cmd, &src_view, &src_rect, &dst_view, &dst_rect, DkBlitFlag_FilterLinear, 0);
     const DkCmdList list = dkCmdBufFinishList(g_copy_cmd);
     if (list == 0) {
         return false;
@@ -366,7 +391,8 @@ void register_swapchain(
     }
 }
 
-void on_present(const std::uint32_t texture_index) noexcept {
+void on_present(
+    void* const queue, void (*const queue_finish)(void*), const std::uint32_t texture_index) noexcept {
     if (!g_preloaded || g_swapchain_count < max_swapchain) {
         return;
     }
@@ -380,6 +406,13 @@ void on_present(const std::uint32_t texture_index) noexcept {
     }
     if (!g_ready || g_bench_done >= bench_frames || texture_index >= g_swapchain_count) {
         return;
+    }
+
+    std::uint64_t fin_us = 0;
+    if (queue_finish != nullptr && queue != nullptr) {
+        const std::uint64_t tf = armGetSystemTick();
+        queue_finish(queue);
+        fin_us = ticks_to_us(armGetSystemTick() - tf);
     }
 
     std::uint64_t copy_us = 0;
@@ -397,8 +430,8 @@ void on_present(const std::uint32_t texture_index) noexcept {
     const std::uint64_t lsfg_us = ticks_to_us(armGetSystemTick() - t0);
     const bool err = dkQueueIsInErrorState(g_device->queue());
 
-    report::note("fg_bench",
-        (static_cast<std::uint64_t>(g_bench_done) << 32) | (succeeded(run) && !err ? 1ULL : 0ULL),
+    report::note("fg_720p",
+        (fin_us << 32) | (succeeded(run) && !err ? 1ULL : 0ULL),
         (copy_us << 32) | (lsfg_us & 0xFFFFFFFFULL));
     ++g_bench_done;
 }

@@ -526,7 +526,9 @@ void queue_present_texture(
     }
 
     if (g_options.run_framegen && texture_index >= 0) {
-        framegen::on_present(static_cast<std::uint32_t>(texture_index));
+        const auto finish = chained<QueueFinish>(Fn::queue_finish);
+        framegen::on_present(queue, reinterpret_cast<void (*)(void*)>(finish),
+            static_cast<std::uint32_t>(texture_index));
     }
 
     report::on_present();
