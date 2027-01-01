@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "deferred.hpp"
+#include "framegen.hpp"
 #include "imports.hpp"
 #include "nv_session.hpp"
 #include "nvn_hooks.hpp"
@@ -49,6 +50,7 @@ constexpr std::string_view profile_root = "sdmc:/SaltySD/plugins/lsfg-nx/profile
 constexpr const char* log_flag = "sdmc:/SaltySD/flags/log.flag";
 constexpr const char* trace_flag = "sdmc:/switch/lsfg-nx/trace.flag";
 constexpr const char* coexistence_flag = "sdmc:/switch/lsfg-nx/coexist.flag";
+constexpr const char* framegen_flag = "sdmc:/switch/lsfg-nx/fg.flag";
 constexpr const char* permissive_flag = "sdmc:/switch/lsfg-nx/permissive.flag";
 constexpr const char* imports_dump = "sdmc:/switch/lsfg-nx/imports.txt";
 
@@ -61,6 +63,7 @@ lsfg::profile::Profile g_profile{};
 bool g_reporting_enabled{};
 bool g_verbose_trace{};
 bool g_run_coexistence_probe{};
+bool g_run_framegen{};
 
 [[nodiscard]] bool flag_present(const char* const path) noexcept {
     FILE* const file = SaltySDCore_fopen(path, "r");
@@ -128,6 +131,7 @@ void install_hooks() {
     lsfg::plugin::nvn::Options options{};
     options.reporting_enabled = g_reporting_enabled;
     options.run_coexistence_probe = g_run_coexistence_probe;
+    options.run_framegen = g_run_framegen;
     options.verbose_trace = g_verbose_trace;
     options.report_every = options.verbose_trace ? trace_report_period : 0;
 
@@ -203,12 +207,14 @@ int main() {
         SaltySDCore_printf("lsfg-nx: shared report transport ready\n");
     }
 
-    g_run_coexistence_probe = g_reporting_enabled && flag_present(coexistence_flag);
-    if (g_run_coexistence_probe) {
+    g_run_framegen = flag_present(framegen_flag) && lsfg::plugin::framegen::preload();
+    g_run_coexistence_probe = !g_run_framegen && g_reporting_enabled && flag_present(coexistence_flag);
+    if (g_run_coexistence_probe || g_run_framegen) {
         const lsfg::plugin::nv_session::ArmResult capture
             = lsfg::plugin::nv_session::arm();
         SaltySDCore_printf(
-            "lsfg-nx: deko3d coexistence probe armed. nvdrv capture %s value=0x%08x\n",
+            "lsfg-nx: %s armed. nvdrv capture %s value=0x%08x\n",
+            g_run_framegen ? "framegen" : "deko3d coexistence probe",
             capture.armed ? "armed" : "unavailable",
             static_cast<unsigned>(capture.value));
     }

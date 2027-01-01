@@ -35,6 +35,7 @@ add_executable(
     source/coexistence.cpp
     source/deferred.cpp
     source/deferred_thunk.s
+    source/framegen.cpp
     source/imports.cpp
     source/main.cpp
     source/nv_service.c
@@ -57,6 +58,7 @@ target_include_directories(lsfg_plugin SYSTEM PRIVATE "${LSFG_SALTYNX_INCLUDE_DI
 target_link_libraries(
     lsfg_plugin
     PRIVATE
+        lsfg::backend
         lsfg::instrument
         lsfg::logging
         lsfg::profile

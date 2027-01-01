@@ -55,6 +55,12 @@ struct Loaded {
 // Reads a cache back and checks it against itself.
 [[nodiscard]] ErrorCode read(std::string_view directory, Loaded& out);
 
+// Reads a cache from preloaded memory buffers (no filesystem access).
+[[nodiscard]] ErrorCode read_from_memory(
+    std::span<const std::uint8_t> manifest,
+    std::span<const std::span<const std::uint8_t>> modules,
+    Loaded& out);
+
 struct Comparison {
     std::uint32_t modules{};
     std::uint32_t differing_modules{};

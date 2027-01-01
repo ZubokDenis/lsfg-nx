@@ -289,6 +289,74 @@ ErrorCode read(const std::string_view directory, Loaded& out) {
     return ErrorCode::ok;
 }
 
+ErrorCode read_from_memory(
+    const std::span<const std::uint8_t> manifest,
+    const std::span<const std::span<const std::uint8_t>> modules,
+    Loaded& out) {
+    out = Loaded{};
+
+    if (manifest.size() < sizeof(ManifestHeader)) {
+        return ErrorCode::cache_integrity_failure;
+    }
+
+    std::memcpy(&out.header, manifest.data(), sizeof(ManifestHeader));
+    if (const ErrorCode result = validate(out.header); !succeeded(result)) {
+        return result;
+    }
+
+    const std::span<const std::uint8_t> payload{
+        manifest.data() + sizeof(ManifestHeader), manifest.size() - sizeof(ManifestHeader)};
+    if (crc32(payload) != out.header.payload_crc32) {
+        return ErrorCode::cache_integrity_failure;
+    }
+
+    std::vector<PassEntry> passes;
+    std::vector<SlotEntry> slots;
+    std::size_t offset = 0;
+    if (!take(payload, offset, out.header.pass_count, passes)
+        || !take(payload, offset, out.header.slot_count, slots)
+        || !take(payload, offset, out.header.image_count, out.graph.images)
+        || !take(payload, offset, out.header.dispatch_count, out.graph.dispatches)
+        || !take(payload, offset, out.header.variant_count, out.graph.variants)
+        || !take(payload, offset, out.header.binding_count, out.graph.bindings)) {
+        return ErrorCode::cache_integrity_failure;
+    }
+    if (offset != payload.size()) {
+        return ErrorCode::cache_integrity_failure;
+    }
+
+    out.graph.config = configuration(out.header);
+    out.graph.uniform_buffer_count = out.header.uniform_buffer_count;
+
+    if (const ErrorCode result = validate(out.header, passes, slots, out.graph);
+        !succeeded(result)) {
+        return result;
+    }
+
+    if (modules.size() < passes.size()) {
+        return ErrorCode::cache_missing;
+    }
+
+    out.passes.reserve(passes.size());
+    for (std::uint32_t index = 0; index < passes.size(); ++index) {
+        const PassEntry& entry = passes[index];
+        const std::span<const std::uint8_t> dksh = modules[index];
+        if (dksh.size() != entry.dksh_size || sha256(dksh) != entry.dksh_hash) {
+            return ErrorCode::cache_integrity_failure;
+        }
+
+        LoadedPass pass;
+        pass.entry = entry;
+        pass.slots.assign(
+            slots.begin() + entry.slot_first,
+            slots.begin() + entry.slot_first + entry.slot_count);
+        pass.dksh.assign(dksh.begin(), dksh.end());
+        out.passes.push_back(std::move(pass));
+    }
+
+    return ErrorCode::ok;
+}
+
 Comparison compare(const Loaded& left, const Contents& right) noexcept {
     Comparison result;
     result.modules = static_cast<std::uint32_t>(right.passes.size());

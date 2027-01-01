@@ -4,6 +4,7 @@
 #include "nvn_hooks.hpp"
 
 #include "coexistence.hpp"
+#include "framegen.hpp"
 #include "imports.hpp"
 #include "nvn_api.hpp"
 #include "observations.hpp"
@@ -321,6 +322,9 @@ int texture_initialize(Texture* const texture, const TextureBuilder* const build
             g_has_display_texture.store(true, std::memory_order_release);
         }
         void* const backing = find_pool_storage(record.memory_pool);
+        if (backing != nullptr) {
+            framegen::register_swapchain(display_logged - 1U, backing, layout_from_record(record));
+        }
         if (display_logged == 1U && backing != nullptr) {
             g_display_storage = backing;
             g_has_display_storage.store(true, std::memory_order_release);
@@ -519,6 +523,10 @@ void queue_present_texture(
                     0);
             }
         }
+    }
+
+    if (g_options.run_framegen && texture_index >= 0) {
+        framegen::on_present(static_cast<std::uint32_t>(texture_index));
     }
 
     report::on_present();
