@@ -44,9 +44,13 @@ jobs:
 
       - name: Install Switch packages
         run: |
-          dkp-pacman -Syu --noconfirm
-          dkp-pacman -S --noconfirm --needed \
-            deko3d switch-curl switch-zlib switch-mbedtls
+          if dkp-pacman -Q deko3d switch-curl switch-zlib switch-mbedtls >/dev/null 2>&1; then
+            echo "Switch packages already present in container image; skipping dkp-pacman."
+          else
+            dkp-pacman -Syu --noconfirm
+            dkp-pacman -S --noconfirm --needed \
+              deko3d switch-curl switch-zlib switch-mbedtls
+          fi
 
       - name: Configure
         run: cmake --preset switch-release
