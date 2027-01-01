@@ -217,14 +217,19 @@ const char* stage_name(const Stage stage) noexcept {
     return "unknown";
 }
 
+bool prepare_arena() noexcept {
+    return ensure_arena();
+}
+
 Result run(
     const ExternalLayout& external_layout, const ProgressCallback progress) noexcept {
     Result result{};
     g_completion_fence = {};
 
-    if (!ensure_arena()) {
+    if (g_arena.storage == nullptr) {
         return result;
     }
+    g_arena.used = 0;
 
     DkDevice device{};
     DkQueue queue{};

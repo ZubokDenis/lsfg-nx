@@ -446,17 +446,29 @@ void queue_present_texture(
 
     if (g_options.run_coexistence_probe
         && !g_coexistence_ran.exchange(true, std::memory_order_relaxed)) {
-        const ::Result result = start_coexistence_worker();
-        if (R_FAILED(result)) {
-            report::on_coexistence_finished("worker_start",
+        if (!coexistence::prepare_arena()) {
+            report::on_coexistence_finished("arena_alloc",
                 false,
-                static_cast<std::uint32_t>(result),
+                0,
                 0,
                 false,
-                DkResult_Fail,
+                DkResult_OutOfMemory,
                 0,
                 0,
                 0);
+        } else {
+            const ::Result result = start_coexistence_worker();
+            if (R_FAILED(result)) {
+                report::on_coexistence_finished("worker_start",
+                    false,
+                    static_cast<std::uint32_t>(result),
+                    0,
+                    false,
+                    DkResult_Fail,
+                    0,
+                    0,
+                    0);
+            }
         }
     }
 

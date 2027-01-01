@@ -65,6 +65,8 @@ struct Result {
 
 using ProgressCallback = void (*)(Stage stage) noexcept;
 
+[[nodiscard]] bool prepare_arena() noexcept;
+
 [[nodiscard]] Result run(
     const ExternalLayout& external_layout, ProgressCallback progress) noexcept;
 
