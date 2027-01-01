@@ -16,6 +16,7 @@ struct WindowBuilder;
 struct Texture;
 struct TextureBuilder;
 struct MemoryPool;
+struct MemoryPoolBuilder;
 struct Sync;
 
 using BootstrapLoader = void* (*)(const char* name);
@@ -29,6 +30,10 @@ using TextureBuilderGetInt = int (*)(const TextureBuilder* builder);
 using TextureBuilderGetStride = std::int64_t (*)(const TextureBuilder* builder);
 using TextureGetAddress = std::uint64_t (*)(const Texture* texture);
 
+using MemoryPoolInitialize = int (*)(MemoryPool* pool, const MemoryPoolBuilder* builder);
+using MemoryPoolBuilderGetMemory = void* (*)(const MemoryPoolBuilder* builder);
+using MemoryPoolBuilderGetSize = std::size_t (*)(const MemoryPoolBuilder* builder);
+using MemoryPoolBuilderGetFlags = int (*)(const MemoryPoolBuilder* builder);
 using MemoryPoolGetBufferAddress = std::uint64_t (*)(const MemoryPool* pool);
 using MemoryPoolMap = void* (*)(const MemoryPool* pool);
 using MemoryPoolGetSize = std::size_t (*)(const MemoryPool* pool);

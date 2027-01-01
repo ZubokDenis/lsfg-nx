@@ -67,6 +67,14 @@ using ProgressCallback = void (*)(Stage stage) noexcept;
 
 [[nodiscard]] bool prepare_arena() noexcept;
 
+struct ExternalWrapResult {
+    bool ok{};
+    std::uint64_t gpu_addr{};
+};
+
+[[nodiscard]] ExternalWrapResult probe_external_wrap(
+    void* storage, const ExternalLayout& external_layout) noexcept;
+
 [[nodiscard]] Result run(
     const ExternalLayout& external_layout, ProgressCallback progress) noexcept;
 

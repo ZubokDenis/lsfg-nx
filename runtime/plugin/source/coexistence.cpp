@@ -217,6 +217,49 @@ const char* stage_name(const Stage stage) noexcept {
     return "unknown";
 }
 
+ExternalWrapResult probe_external_wrap(
+    void* const storage, const ExternalLayout& external_layout) noexcept {
+    ExternalWrapResult out{};
+    if (storage == nullptr || g_arena.storage == nullptr) {
+        return out;
+    }
+    g_arena.used = 0;
+
+    DkDeviceMaker device_maker;
+    dkDeviceMakerDefaults(&device_maker);
+    device_maker.userData = &g_arena;
+    device_maker.cbAlloc = &allocate;
+    device_maker.cbFree = &release;
+
+    DkDevice device = dkDeviceCreate(&device_maker);
+    if (device == nullptr) {
+        return out;
+    }
+
+    DkImageLayout layout{};
+    if (reconstruct_external_layout(device, external_layout, layout) != DkResult_Success) {
+        dkDeviceDestroy(device);
+        return out;
+    }
+
+    DkMemBlockMaker maker;
+    dkMemBlockMakerDefaults(&maker, device, static_cast<std::uint32_t>(external_layout.pool_size));
+    maker.storage = storage;
+    maker.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+
+    DkMemBlock mem = dkMemBlockCreate(&maker);
+    if (mem != nullptr) {
+        DkImage image{};
+        dkImageInitialize(&image, &layout, mem, static_cast<std::uint32_t>(external_layout.storage_offset));
+        out.ok = true;
+        out.gpu_addr = dkMemBlockGetGpuAddr(mem);
+        dkMemBlockDestroy(mem);
+    }
+
+    dkDeviceDestroy(device);
+    return out;
+}
+
 bool prepare_arena() noexcept {
     return ensure_arena();
 }

@@ -35,6 +35,7 @@ constexpr std::uint16_t trace_per_kind = 16;
 
 enum class Fn : std::size_t {
     texture_initialize,
+    memory_pool_initialize,
     window_builder_set_textures,
     window_initialize,
     window_set_present_interval,
@@ -75,6 +76,9 @@ struct Queries {
     MemoryPoolMap pool_map{};
     MemoryPoolGetSize pool_size{};
     MemoryPoolGetFlags pool_flags{};
+    MemoryPoolBuilderGetMemory pool_builder_memory{};
+    MemoryPoolBuilderGetSize pool_builder_size{};
+    MemoryPoolBuilderGetFlags pool_builder_flags{};
     WindowGetPresentInterval present_interval{};
     WindowGetNumActiveTextures active_textures{};
     // Which of the above the game's own copy of the API does not export.
@@ -101,6 +105,27 @@ void report_coexistence_progress(const coexistence::Stage /*stage*/) noexcept {
 
 instrument::TextureRecord g_display_texture{};
 std::atomic<bool> g_has_display_texture{false};
+
+struct PoolBacking {
+    std::uint64_t pool{};
+    void* storage{};
+    std::size_t size{};
+    std::uint32_t flags{};
+};
+
+std::array<PoolBacking, 16> g_pool_backings{};
+std::size_t g_pool_backing_count{};
+void* g_display_storage{};
+std::atomic<bool> g_has_display_storage{false};
+
+[[nodiscard]] void* find_pool_storage(const std::uint64_t pool) noexcept {
+    for (std::size_t i = 0; i < g_pool_backing_count; ++i) {
+        if (g_pool_backings[i].pool == pool) {
+            return g_pool_backings[i].storage;
+        }
+    }
+    return nullptr;
+}
 
 [[nodiscard]] coexistence::ExternalLayout layout_from_record(
     const instrument::TextureRecord& texture) noexcept {
@@ -149,6 +174,11 @@ void coexistence_worker(void*) {
         result.layout_size,
         result.layout_alignment,
         result.layout_kind);
+    if (result.passed && g_has_display_storage.load(std::memory_order_acquire)) {
+        const auto wrap = coexistence::probe_external_wrap(
+            g_display_storage, current_external_layout());
+        report::note("ext_wrap", wrap.ok ? 1ULL : 0ULL, wrap.gpu_addr);
+    }
 }
 
 [[nodiscard]] ::Result start_coexistence_worker() noexcept {
@@ -205,6 +235,29 @@ void trace(const EventKind kind, const std::uint64_t object, const std::uint64_t
     if (should_trace(kind)) {
         observe->trace.push(kind, now(), object, detail);
     }
+}
+
+int memory_pool_initialize(
+    MemoryPool* const pool, const MemoryPoolBuilder* const builder) noexcept {
+    const auto original = chained<MemoryPoolInitialize>(Fn::memory_pool_initialize);
+    const int result = original(pool, builder);
+    if (result == 0 || pool == nullptr || builder == nullptr) {
+        return result;
+    }
+
+    const std::size_t size
+        = g_queries.pool_builder_size != nullptr ? g_queries.pool_builder_size(builder) : 0;
+    const auto flags = g_queries.pool_builder_flags != nullptr
+        ? static_cast<std::uint32_t>(g_queries.pool_builder_flags(builder))
+        : 0U;
+    void* const storage
+        = g_queries.pool_builder_memory != nullptr ? g_queries.pool_builder_memory(builder) : nullptr;
+
+    if (size == 0x870000U && g_pool_backing_count < g_pool_backings.size()) {
+        g_pool_backings[g_pool_backing_count++]
+            = PoolBacking{handle_of(pool), storage, size, flags};
+    }
+    return result;
 }
 
 int texture_initialize(Texture* const texture, const TextureBuilder* const builder) noexcept {
@@ -267,16 +320,12 @@ int texture_initialize(Texture* const texture, const TextureBuilder* const build
             g_display_texture = record;
             g_has_display_texture.store(true, std::memory_order_release);
         }
-        report::note("disp_pool_addr", record.pool_cpu_address, record.pool_address);
-        report::note("disp_tex", record.handle, record.texture_address);
-        if (display_logged == 1U) {
-            report::note("disp_meta",
-                (static_cast<std::uint64_t>(record.width) << 32) | record.height,
-                (static_cast<std::uint64_t>(record.format) << 32) | record.flags);
-            report::note("disp_kind",
-                (static_cast<std::uint64_t>(record.pool_flags) << 32) | record.storage_class,
-                record.storage_size);
+        void* const backing = find_pool_storage(record.memory_pool);
+        if (display_logged == 1U && backing != nullptr) {
+            g_display_storage = backing;
+            g_has_display_storage.store(true, std::memory_order_release);
         }
+        report::note("disp_backing", record.memory_pool, handle_of(backing));
     }
 
     const Observe observe;
@@ -531,6 +580,8 @@ struct Binding {
 const std::array<Binding, static_cast<std::size_t>(Fn::count)> g_bindings{
     Binding{"nvnTextureInitialize", Fn::texture_initialize,
         reinterpret_cast<void*>(&texture_initialize)},
+    Binding{"nvnMemoryPoolInitialize", Fn::memory_pool_initialize,
+        reinterpret_cast<void*>(&memory_pool_initialize)},
     Binding{"nvnWindowBuilderSetTextures", Fn::window_builder_set_textures,
         reinterpret_cast<void*>(&window_builder_set_textures)},
     Binding{"nvnWindowInitialize", Fn::window_initialize,
@@ -583,6 +634,9 @@ void resolve_queries(Device* const device) noexcept {
     resolve(device, "nvnMemoryPoolMap", g_queries.pool_map);
     resolve(device, "nvnMemoryPoolGetSize", g_queries.pool_size);
     resolve(device, "nvnMemoryPoolGetFlags", g_queries.pool_flags);
+    resolve(device, "nvnMemoryPoolBuilderGetMemory", g_queries.pool_builder_memory);
+    resolve(device, "nvnMemoryPoolBuilderGetSize", g_queries.pool_builder_size);
+    resolve(device, "nvnMemoryPoolBuilderGetFlags", g_queries.pool_builder_flags);
     resolve(device, "nvnWindowGetPresentInterval", g_queries.present_interval);
     resolve(device, "nvnWindowGetNumActiveTextures", g_queries.active_textures);
 
