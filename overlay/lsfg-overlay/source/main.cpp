@@ -46,6 +46,7 @@ std::uint32_t g_fg_model{};
 bool g_swap_order{};
 bool g_alt_phase{true};
 std::uint32_t g_debug_view{}; // 0=Normal 60, 1=Gen Only, 2=Real Only
+std::uint32_t g_guard_mode{2}; // 0=Off, 1=Border, 2=Full, 3=Strong
 bool g_fg_active{};
 std::uint32_t g_fg_frame_us{};
 bool g_has_runtime{};
@@ -142,6 +143,7 @@ void load_fg_config() {
     g_swap_order = false;
     g_alt_phase = true;
     g_debug_view = 0;
+    g_guard_mode = 2;
     FILE* const file = std::fopen(fg_config_path, "rb");
     if (file == nullptr) {
         return;
@@ -178,6 +180,12 @@ void load_fg_config() {
             g_debug_view = static_cast<std::uint32_t>(ch - '0');
         }
     }
+    if (const std::size_t pos = view.find("guard="); pos != std::string_view::npos) {
+        const char ch = view[pos + 6U];
+        if (ch >= '0' && ch <= '3') {
+            g_guard_mode = static_cast<std::uint32_t>(ch - '0');
+        }
+    }
 }
 
 void save_fg_config() {
@@ -186,14 +194,15 @@ void save_fg_config() {
         return;
     }
     std::fprintf(file,
-        "enabled=%u\npreset=%u\nres=%u\nmodel=%u\norder=%u\nphase=%u\nview=%u\n",
+        "enabled=%u\npreset=%u\nres=%u\nmodel=%u\norder=%u\nphase=%u\nview=%u\nguard=%u\n",
         g_fg_enabled ? 1U : 0U,
         static_cast<unsigned>(g_fg_preset),
         g_fg_native_res ? 1U : 0U,
         static_cast<unsigned>(g_fg_model),
         g_swap_order ? 1U : 0U,
         g_alt_phase ? 1U : 0U,
-        static_cast<unsigned>(g_debug_view));
+        static_cast<unsigned>(g_debug_view),
+        static_cast<unsigned>(g_guard_mode));
     std::fflush(file);
     std::fclose(file);
 }
@@ -330,6 +339,7 @@ void drain_reports() {
     g_swap_order = (lf & (1U << 8U)) != 0U;
     g_alt_phase = (lf & (1U << 9U)) != 0U;
     g_debug_view = (lf >> 10U) & 3U;
+    g_guard_mode = (lf >> 12U) & 3U;
     shmemClose(&memory);
 
     if (write_failed) {
@@ -348,7 +358,8 @@ void push_live_flags() {
     const std::uint32_t packed = (g_fg_enabled ? 1U : 0U)
         | (g_swap_order ? (1U << 8U) : 0U)
         | (g_alt_phase ? (1U << 9U) : 0U)
-        | ((g_debug_view & 3U) << 10U);
+        | ((g_debug_view & 3U) << 10U)
+        | ((g_guard_mode & 3U) << 12U);
     SharedMemory memory{};
     shmemLoadRemote(&memory, handle, salty_shared_size, Perm_Rw);
     if (R_SUCCEEDED(shmemMap(&memory))) {
@@ -460,6 +471,21 @@ public:
             return true;
         });
         list->addItem(view_item);
+
+        static constexpr std::array<const char*, 4> guard_names{
+            "Off", "Border", "Full", "Strong"};
+        auto* guard_item = new tsl::elm::ListItem("Guard", guard_names[g_guard_mode & 3U]);
+        guard_item->setClickListener([guard_item](const u64 keys) {
+            if ((keys & HidNpadButton_A) == 0) {
+                return false;
+            }
+            g_guard_mode = (g_guard_mode + 1U) & 3U;
+            guard_item->setValue(guard_names[g_guard_mode]);
+            save_fg_config();
+            push_live_flags();
+            return true;
+        });
+        list->addItem(guard_item);
 
         list->addItem(new tsl::elm::CategoryHeader("This Game"));
         if (g_current_tid != 0) {

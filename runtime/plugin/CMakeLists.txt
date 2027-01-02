@@ -15,6 +15,19 @@ add_custom_target(lsfg_coexistence_dksh DEPENDS "${_coexistence_dksh}")
 dkp_set_target_file(lsfg_coexistence_dksh "${_coexistence_dksh}")
 dkp_add_embedded_binary_library(lsfg_coexistence_shader lsfg_coexistence_dksh)
 
+set(_guard_shader "${CMAKE_CURRENT_SOURCE_DIR}/shaders/guard.comp")
+set(_guard_dksh "${CMAKE_CURRENT_BINARY_DIR}/guard.dksh")
+add_custom_command(
+    OUTPUT "${_guard_dksh}"
+    COMMAND "${LSFG_UAM_TOOL}" -s comp -o "${_guard_dksh}" "${_guard_shader}"
+    DEPENDS "${_guard_shader}"
+    COMMENT "Compiling LSFG Guard post-process shader"
+    VERBATIM
+)
+add_custom_target(lsfg_guard_dksh DEPENDS "${_guard_dksh}")
+dkp_set_target_file(lsfg_guard_dksh "${_guard_dksh}")
+dkp_add_embedded_binary_library(lsfg_guard_shader lsfg_guard_dksh)
+
 # The toolchain links every executable with libnx's specs.
 string(
     REGEX REPLACE
@@ -70,6 +83,7 @@ target_link_libraries(
         lsfg::version
         lsfg::deko3d_interop
         lsfg_coexistence_shader
+        lsfg_guard_shader
         $<IF:$<CONFIG:Debug>,deko3dd,deko3d>
 )
 

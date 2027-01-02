@@ -15,6 +15,7 @@
 #include <lsfg/common/image_graph.hpp>
 
 #include <deko3d.h>
+#include <guard_dksh.h>
 #include <saltysd_core.h>
 #include <saltysd_dynamic.h>
 #include <switch.h>
@@ -104,6 +105,7 @@ bool g_start_enabled{true};
 bool g_start_swap_order{};
 bool g_start_alt_phase{true};
 std::uint32_t g_start_debug_view{};
+std::uint32_t g_start_guard_mode{2}; // 0=Off, 1=Border, 2=Full, 3=Strong
 std::uint32_t g_preset{default_preset};
 
 struct SwapchainSlot {
@@ -145,6 +147,33 @@ DkCmdBuf g_copy_cmd{};
 // on slot `index` and real N on the next acquired slot without overwriting it.
 DkMemBlock g_real_mem{};
 DkImage g_real_image{};
+
+// LSFG Guard v1: lightweight screen-space repair pass (border halos + character/HUD).
+struct GuardDkshHeader {
+    std::uint32_t magic{};
+    std::uint32_t header_size{};
+    std::uint32_t control_size{};
+    std::uint32_t code_size{};
+    std::uint32_t programs_offset{};
+    std::uint32_t program_count{};
+};
+struct alignas(16) GuardParams {
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::uint32_t mode{};
+    std::uint32_t pad{};
+};
+DkMemBlock g_guard_img_mem{};
+DkImage g_guard_image{};
+DkMemBlock g_guard_desc_mem{};
+DkMemBlock g_guard_ubo_mem{};
+DkMemBlock g_guard_code_mem{};
+DkShader g_guard_shader{};
+DkMemBlock g_guard_cmd_mem[2]{};
+DkCmdBuf g_guard_cmd[2]{};
+DkCmdList g_guard_lists[2]{};
+bool g_guard_ready{};
+std::uint32_t g_guard_last_mode{0xFFFF'FFFFU};
 
 [[nodiscard]] std::uint64_t ticks_to_us(const std::uint64_t ticks) noexcept {
     return (ticks * 1'000'000ULL) / tick_freq;
@@ -341,6 +370,176 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
     return !dkQueueIsInErrorState(g_device->queue());
 }
 
+[[nodiscard]] bool init_guard(const DkDevice device) noexcept {
+    g_guard_ready = false;
+    g_guard_last_mode = 0xFFFF'FFFFU;
+    if (guard_dksh_size < sizeof(GuardDkshHeader)) {
+        report::note("guard_init_fail", 1, guard_dksh_size);
+        return false;
+    }
+    GuardDkshHeader hdr{};
+    std::memcpy(&hdr, guard_dksh, sizeof(hdr));
+    if (hdr.control_size == 0 || hdr.code_size == 0
+        || hdr.control_size + hdr.code_size > guard_dksh_size) {
+        report::note("guard_init_fail", 2, hdr.code_size);
+        return false;
+    }
+
+    const DkImage* const h0 = g_using_v4 ? framegen_v4::frame_image(0) : g_resources->image(0);
+    const DkImage* const h1 = g_using_v4 ? framegen_v4::frame_image(1) : g_resources->image(1);
+    const DkImage* const gen = g_using_v4
+        ? framegen_v4::generated_image()
+        : g_resources->image(g_generated_image_idx);
+    if (h0 == nullptr || h1 == nullptr || gen == nullptr) {
+        report::note("guard_init_fail", 3, 0);
+        return false;
+    }
+
+    // Output image (RGBA8_Unorm, g_fg_width x g_fg_height).
+    DkImageLayoutMaker lm;
+    dkImageLayoutMakerDefaults(&lm, device);
+    lm.type = DkImageType_2D;
+    lm.flags = DkImageFlags_UsageLoadStore | DkImageFlags_Usage2DEngine;
+    lm.format = DkImageFormat_RGBA8_Unorm;
+    lm.dimensions[0] = g_fg_width;
+    lm.dimensions[1] = g_fg_height;
+    DkImageLayout layout{};
+    dkImageLayoutInitialize(&layout, &lm);
+    const std::uint64_t mask = DK_MEMBLOCK_ALIGNMENT - 1ULL;
+    const std::uint32_t img_bytes = static_cast<std::uint32_t>((dkImageLayoutGetSize(&layout) + mask) & ~mask);
+    DkMemBlockMaker imm;
+    dkMemBlockMakerDefaults(&imm, device, img_bytes);
+    imm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    g_guard_img_mem = dkMemBlockCreate(&imm);
+    if (g_guard_img_mem == nullptr) {
+        report::note("guard_init_fail", 4, img_bytes);
+        return false;
+    }
+    dkImageInitialize(&g_guard_image, &layout, g_guard_img_mem, 0);
+
+    // Descriptors: 4 images (0=h0, 1=h1, 2=gen, 3=out_storage) + 1 sampler.
+    constexpr std::uint32_t desc_sz = sizeof(DkImageDescriptor);
+    constexpr std::uint32_t samp_off = 4U * desc_sz;
+    DkMemBlockMaker dmm;
+    dkMemBlockMakerDefaults(&dmm, device, DK_MEMBLOCK_ALIGNMENT);
+    dmm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    g_guard_desc_mem = dkMemBlockCreate(&dmm);
+    if (g_guard_desc_mem == nullptr) {
+        report::note("guard_init_fail", 5, 0);
+        return false;
+    }
+    auto* const table = static_cast<std::uint8_t*>(dkMemBlockGetCpuAddr(g_guard_desc_mem));
+    const std::array<const DkImage*, 4> imgs{h0, h1, gen, &g_guard_image};
+    for (std::uint32_t i = 0; i < 4U; ++i) {
+        DkImageView iv;
+        dkImageViewDefaults(&iv, imgs[i]);
+        dkImageDescriptorInitialize(
+            reinterpret_cast<DkImageDescriptor*>(table + i * desc_sz),
+            &iv, i == 3U, false);
+    }
+    DkSampler samp;
+    dkSamplerDefaults(&samp);
+    samp.minFilter = DkFilter_Nearest;
+    samp.magFilter = DkFilter_Nearest;
+    samp.wrapMode[0] = DkWrapMode_ClampToEdge;
+    samp.wrapMode[1] = DkWrapMode_ClampToEdge;
+    samp.wrapMode[2] = DkWrapMode_ClampToEdge;
+    dkSamplerDescriptorInitialize(
+        reinterpret_cast<DkSamplerDescriptor*>(table + samp_off), &samp);
+
+    // Uniform buffer (width, height, mode, pad).
+    DkMemBlockMaker umm;
+    dkMemBlockMakerDefaults(&umm, device, DK_MEMBLOCK_ALIGNMENT);
+    umm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    g_guard_ubo_mem = dkMemBlockCreate(&umm);
+    if (g_guard_ubo_mem == nullptr) {
+        report::note("guard_init_fail", 6, 0);
+        return false;
+    }
+    const GuardParams gp{g_fg_width, g_fg_height, g_start_guard_mode, 0U};
+    std::memcpy(dkMemBlockGetCpuAddr(g_guard_ubo_mem), &gp, sizeof(gp));
+    g_guard_last_mode = g_start_guard_mode;
+
+    // Shader code memory.
+    const std::uint32_t code_bytes = static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(hdr.code_size) + DK_SHADER_CODE_UNUSABLE_SIZE + mask) & ~mask);
+    DkMemBlockMaker cmm;
+    dkMemBlockMakerDefaults(&cmm, device, code_bytes);
+    cmm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code;
+    g_guard_code_mem = dkMemBlockCreate(&cmm);
+    if (g_guard_code_mem == nullptr) {
+        report::note("guard_init_fail", 7, code_bytes);
+        return false;
+    }
+    std::memcpy(dkMemBlockGetCpuAddr(g_guard_code_mem), guard_dksh + hdr.control_size, hdr.code_size);
+    DkShaderMaker sm;
+    dkShaderMakerDefaults(&sm, g_guard_code_mem, 0);
+    sm.control = guard_dksh;
+    dkShaderInitialize(&g_guard_shader, &sm);
+    if (!dkShaderIsValid(&g_guard_shader)) {
+        report::note("guard_init_fail", 8, 0);
+        return false;
+    }
+
+    // Pre-record 2 command lists (parity 0: prev=1,curr=0; parity 1: prev=0,curr=1).
+    const DkGpuAddr img_desc_addr = dkMemBlockGetGpuAddr(g_guard_desc_mem);
+    const DkGpuAddr samp_desc_addr = img_desc_addr + samp_off;
+    const DkGpuAddr ubo_addr = dkMemBlockGetGpuAddr(g_guard_ubo_mem);
+    const std::uint32_t gx = (g_fg_width + 15U) / 16U;
+    const std::uint32_t gy = (g_fg_height + 15U) / 16U;
+
+    for (std::uint32_t parity = 0; parity < 2U; ++parity) {
+        DkMemBlockMaker qcm;
+        dkMemBlockMakerDefaults(&qcm, device, DK_MEMBLOCK_ALIGNMENT);
+        qcm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+        g_guard_cmd_mem[parity] = dkMemBlockCreate(&qcm);
+        DkCmdBufMaker cbm;
+        dkCmdBufMakerDefaults(&cbm, device);
+        g_guard_cmd[parity] = dkCmdBufCreate(&cbm);
+        if (g_guard_cmd_mem[parity] == nullptr || g_guard_cmd[parity] == nullptr) {
+            report::note("guard_init_fail", 9, parity);
+            return false;
+        }
+        const DkCmdBuf cmd = g_guard_cmd[parity];
+        dkCmdBufClear(cmd);
+        dkCmdBufAddMemory(cmd, g_guard_cmd_mem[parity], 0, DK_MEMBLOCK_ALIGNMENT);
+        dkCmdBufBindImageDescriptorSet(cmd, img_desc_addr, 4U);
+        dkCmdBufBindSamplerDescriptorSet(cmd, samp_desc_addr, 1U);
+        dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Descriptors | DkInvalidateFlags_Image);
+        const DkShader* const sp = &g_guard_shader;
+        dkCmdBufBindShaders(cmd, DkStageFlag_Compute, &sp, 1);
+        dkCmdBufBindUniformBuffer(cmd, DkStage_Compute, 0, ubo_addr, 0x100U);
+        const std::array<DkResHandle, 3> tex{
+            dkMakeTextureHandle(parity == 0U ? 1U : 0U, 0U), // prev
+            dkMakeTextureHandle(parity == 0U ? 0U : 1U, 0U), // curr
+            dkMakeTextureHandle(2U, 0U),                     // gen
+        };
+        const std::array<DkResHandle, 1> out_img{dkMakeImageHandle(3U)};
+        dkCmdBufBindTextures(cmd, DkStage_Compute, 0, tex.data(), 3U);
+        dkCmdBufBindImages(cmd, DkStage_Compute, 0, out_img.data(), 1U);
+        dkCmdBufDispatchCompute(cmd, gx, gy, 1U);
+        dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Image);
+        g_guard_lists[parity] = dkCmdBufFinishList(cmd);
+        if (g_guard_lists[parity] == 0) {
+            report::note("guard_init_fail", 10, parity);
+            return false;
+        }
+    }
+
+    g_guard_ready = true;
+    report::note("guard_init_ok", g_fg_width, g_fg_height);
+    return true;
+}
+
+void update_guard_mode(const std::uint32_t mode) noexcept {
+    if (!g_guard_ready || g_guard_last_mode == mode || g_guard_ubo_mem == nullptr) {
+        return;
+    }
+    const GuardParams gp{g_fg_width, g_fg_height, mode, 0U};
+    std::memcpy(dkMemBlockGetCpuAddr(g_guard_ubo_mem), &gp, sizeof(gp));
+    g_guard_last_mode = mode;
+}
+
 void init() noexcept {
     g_init_attempted = true;
     if (!g_preloaded || !nv_session::captured()) {
@@ -405,6 +604,7 @@ void init() noexcept {
             report::note("fg_init", 0, 15);
             return;
         }
+        (void)init_guard(g_device->handle());
         DkMemBlockMaker cm;
         dkMemBlockMakerDefaults(&cm, g_device->handle(), DK_MEMBLOCK_ALIGNMENT);
         cm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
@@ -536,6 +736,8 @@ void init() noexcept {
         }
     }
 
+    (void)init_guard(g_device->handle());
+
     DkMemBlockMaker cm;
     dkMemBlockMakerDefaults(&cm, g_device->handle(), DK_MEMBLOCK_ALIGNMENT);
     cm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
@@ -559,6 +761,7 @@ void load_config() noexcept {
     g_start_swap_order = false; // Gen -> Real
     g_start_alt_phase = true;   // Alt (f)
     g_start_debug_view = 0;     // Normal 60
+    g_start_guard_mode = 2;     // Full (Border + Character/HUD)
     g_preset = default_preset;
     g_use_native_res = false;
     g_model_choice = 0;
@@ -600,6 +803,12 @@ void load_config() noexcept {
             g_start_debug_view = static_cast<std::uint32_t>(ch - '0');
         }
     }
+    if (const std::size_t pos = view.find("guard="); pos != std::string_view::npos) {
+        const char ch = view[pos + 6U];
+        if (ch >= '0' && ch <= '3') {
+            g_start_guard_mode = static_cast<std::uint32_t>(ch - '0');
+        }
+    }
 }
 
 bool preload() noexcept {
@@ -607,7 +816,8 @@ bool preload() noexcept {
     const std::uint32_t initial_flags = (g_start_enabled ? 1U : 0U)
         | (g_start_swap_order ? (1U << 8U) : 0U)
         | (g_start_alt_phase ? (1U << 9U) : 0U)
-        | ((g_start_debug_view & 3U) << 10U);
+        | ((g_start_debug_view & 3U) << 10U)
+        | ((g_start_guard_mode & 3U) << 12U);
     report::init_fg_control(initial_flags, g_preset);
 
     g_using_v4 = false;
@@ -686,6 +896,7 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
     const bool swap_order = (live_flags & (1U << 8U)) != 0U;
     const bool alt_phase = (live_flags & (1U << 9U)) != 0U;
     const std::uint32_t debug_view = (live_flags >> 10U) & 3U; // 0=Normal, 1=GenOnly, 2=RealOnly
+    const std::uint32_t guard_mode = (live_flags >> 12U) & 3U; // 0=Off, 1=Border, 2=Full, 3=Strong
 
     const std::uint32_t sw = g_swapchain[texture_index].layout.width;
     const std::uint32_t sh = g_swapchain[texture_index].layout.height;
@@ -730,11 +941,22 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
         : g_cmd_lists[(alt_phase ? g_real_frames : (g_real_frames - 1U)) % g_cycle_len];
     dkQueueSubmitCommands(g_device->queue(), list);
     dkQueueWaitIdle(g_device->queue());
-    const std::uint64_t lsfg_us = ticks_to_us(armGetSystemTick() - t0);
     if (dkQueueIsInErrorState(g_device->queue())) {
         ++g_real_frames;
         return false;
     }
+
+    // 4b. LSFG Guard v1 post-process (repairs border halos & static foreground/HUD).
+    const DkImage* out_gen_img = gen_img;
+    if (guard_mode != 0U && g_guard_ready && debug_view != 2U) {
+        update_guard_mode(guard_mode);
+        dkQueueSubmitCommands(g_device->queue(), g_guard_lists[hist_slot]);
+        dkQueueWaitIdle(g_device->queue());
+        if (!dkQueueIsInErrorState(g_device->queue())) {
+            out_gen_img = &g_guard_image;
+        }
+    }
+    const std::uint64_t lsfg_us = ticks_to_us(armGetSystemTick() - t0);
 
     // Debug view 2: Real Only (skip extra present, show original real N).
     if (debug_view == 2U) {
@@ -745,7 +967,7 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
 
     // Debug view 1: Gen Only (replace slot with generated N-0.5, single present).
     if (debug_view == 1U) {
-        if (run_copy(gen_img, &g_swapchain[texture_index].image,
+        if (run_copy(out_gen_img, &g_swapchain[texture_index].image,
                 g_fg_width, g_fg_height, sw, sh, need_scale)) {
             cb.present(cb.queue, cb.window, static_cast<int>(texture_index));
             ++g_real_frames;
@@ -762,7 +984,7 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
     bool have_next = false;
     if (cb.acquire != nullptr && cb.sync != nullptr && cb.sync_wait != nullptr) {
         const auto write_gen = [&](const std::uint32_t slot) {
-            return run_copy(gen_img, &g_swapchain[slot].image,
+            return run_copy(out_gen_img, &g_swapchain[slot].image,
                 g_fg_width, g_fg_height, sw, sh, need_scale);
         };
         const auto write_real = [&](const std::uint32_t slot) {

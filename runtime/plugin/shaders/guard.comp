@@ -1,0 +1,105 @@
+// Copyright 2026 PalindromicBreadLoaf (palindromicbreadloaf@tuta.com)
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// LSFG Guard v1: lightweight post-FG screen-space repair pass.
+//   mode 1 (Border): repairs distorted clamp/border halos along the 4 screen edges.
+//   mode 2 (Full):   Border + static foreground/character/HUD repair (Marston head/body).
+//   mode 3 (Strong): wider & stronger Character + Border repair.
+
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std140, binding = 0) uniform GuardParams {
+    uint width;
+    uint height;
+    uint mode;
+    uint pad;
+} params;
+
+layout(binding = 0) uniform sampler2D u_prev;
+layout(binding = 1) uniform sampler2D u_curr;
+layout(binding = 2) uniform sampler2D u_gen;
+
+layout(rgba8, binding = 0) uniform writeonly image2D u_out;
+
+float color_dist(vec3 a, vec3 b) {
+    vec3 d = abs(a - b);
+    return max(d.r, max(d.g, d.b));
+}
+
+float sample_dpc(ivec2 coord, ivec2 max_coord) {
+    ivec2 c = clamp(coord, ivec2(0), max_coord);
+    return color_dist(texelFetch(u_prev, c, 0).rgb, texelFetch(u_curr, c, 0).rgb);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (uint(p.x) >= params.width || uint(p.y) >= params.height) {
+        return;
+    }
+
+    ivec2 max_coord = ivec2(int(params.width) - 1, int(params.height) - 1);
+    vec3 prev_c = texelFetch(u_prev, p, 0).rgb;
+    vec3 curr_c = texelFetch(u_curr, p, 0).rgb;
+    vec3 gen_c  = texelFetch(u_gen,  p, 0).rgb;
+
+    float d_pc  = color_dist(prev_c, curr_c);
+    float d_gen = min(color_dist(gen_c, prev_c), color_dist(gen_c, curr_c));
+
+    vec2 uv = (vec2(p) + 0.5) / vec2(float(params.width), float(params.height));
+    bool strong = (params.mode >= 3u);
+
+    // 1. Adaptive Screen-Edge Border Guard (eliminates 3.1 clamp/border halos).
+    float border_x = strong ? 0.075 : 0.055;
+    float border_y = strong ? 0.090 : 0.065;
+    float edge_x = 1.0 - smoothstep(0.0, border_x, min(uv.x, 1.0 - uv.x));
+    float edge_y = 1.0 - smoothstep(0.0, border_y, min(uv.y, 1.0 - uv.y));
+    float edge_zone = max(edge_x, edge_y);
+    float edge_err  = smoothstep(0.04, 0.16, d_gen);
+    float edge_w    = edge_zone * edge_err;
+
+    // 2. Character / Static-Foreground / HUD Repair (modes 2 & 3).
+    float char_w = 0.0;
+    if (params.mode >= 2u) {
+        // Check if pixel lies in the 3rd-person character zone around screen center.
+        bool in_center = (uv.x >= 0.22 && uv.x <= 0.78 && uv.y >= 0.14 && uv.y <= 0.98);
+
+        float s_lo, s_hi, g_lo, g_hi;
+        if (strong) {
+            s_lo = in_center ? 0.055 : 0.035;
+            s_hi = in_center ? 0.150 : 0.100;
+            g_lo = in_center ? 0.070 : 0.110;
+            g_hi = in_center ? 0.180 : 0.240;
+        } else {
+            s_lo = in_center ? 0.035 : 0.025;
+            s_hi = in_center ? 0.100 : 0.075;
+            g_lo = in_center ? 0.100 : 0.140;
+            g_hi = in_center ? 0.240 : 0.300;
+        }
+
+        // Only pay for neighborhood fetches when gen actually diverges from real frames.
+        if (d_gen > g_lo && d_pc < s_hi) {
+            int step = strong ? 3 : 2;
+            float n0 = sample_dpc(p + ivec2(-step, 0), max_coord);
+            float n1 = sample_dpc(p + ivec2( step, 0), max_coord);
+            float n2 = sample_dpc(p + ivec2(0, -step), max_coord);
+            float n3 = sample_dpc(p + ivec2(0,  step), max_coord);
+
+            float static_neighbors = 0.0;
+            if (n0 < s_hi * 1.35) static_neighbors += 1.0;
+            if (n1 < s_hi * 1.35) static_neighbors += 1.0;
+            if (n2 < s_hi * 1.35) static_neighbors += 1.0;
+            if (n3 < s_hi * 1.35) static_neighbors += 1.0;
+
+            float patch_support = smoothstep(1.0, 2.5, static_neighbors);
+            float static_w = 1.0 - smoothstep(s_lo, s_hi, d_pc);
+            float err_w    = smoothstep(g_lo, g_hi, d_gen);
+            char_w = clamp(static_w * err_w * patch_support, 0.0, 1.0);
+        }
+    }
+
+    vec3 out_rgb = mix(gen_c, 0.5 * (prev_c + curr_c), char_w);
+    out_rgb = mix(out_rgb, curr_c, edge_w);
+    imageStore(u_out, p, vec4(out_rgb, 1.0));
+}
