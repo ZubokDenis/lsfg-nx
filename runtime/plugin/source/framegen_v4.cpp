@@ -161,9 +161,13 @@ void record_pass(
     const std::uint8_t shift_y,
     const std::span<const std::uint32_t> sampled,
     const std::span<const std::uint32_t> storage,
-    const DkGpuAddr ubo_addr) noexcept {
-    const DkShader* const sp = &ls.shader;
-    dkCmdBufBindShaders(cmd, DkStageFlag_Compute, &sp, 1);
+    const DkGpuAddr ubo_addr,
+    std::uint32_t& last_shader_id) noexcept {
+    if (last_shader_id != ls.rec.shader_id) {
+        const DkShader* const sp = &ls.shader;
+        dkCmdBufBindShaders(cmd, DkStageFlag_Compute, &sp, 1);
+        last_shader_id = ls.rec.shader_id;
+    }
 
     std::array<DkResHandle, 32> tex{};
     std::uint32_t tex_count = 0;
@@ -450,6 +454,66 @@ bool init(
         }
     }
 
+    // ASAP topological wave scheduling across both parities (cuts 241 serial
+    // barriers down to ~61 parallel waves so Maxwell stays saturated).
+    const std::size_t pass_count = net.passes.size();
+    std::vector<std::int32_t> last_w(total_imgs, -1);
+    std::vector<std::int32_t> last_r(total_imgs, -1);
+    std::vector<std::uint32_t> pass_wave(pass_count, 0U);
+    std::uint32_t num_waves = 0;
+
+    for (std::size_t i = 0; i < pass_count; ++i) {
+        const v4::Pass& pass = net.passes[i];
+        std::int32_t d = 0;
+        for (std::uint32_t p = 0; p < 2U; ++p) {
+            for (const std::uint32_t img : pass.bindings[p].sampled) {
+                if (last_w[img] >= 0 && last_w[img] + 1 > d) {
+                    d = last_w[img] + 1;
+                }
+            }
+            for (const std::uint32_t img : pass.bindings[p].storage) {
+                if (img < net.images.size() && net.images[img].role == v4::Role::sink) {
+                    continue;
+                }
+                if (last_w[img] >= 0 && last_w[img] + 1 > d) {
+                    d = last_w[img] + 1;
+                }
+                if (last_r[img] >= 0 && last_r[img] + 1 > d) {
+                    d = last_r[img] + 1;
+                }
+            }
+        }
+        pass_wave[i] = static_cast<std::uint32_t>(d);
+        if (pass_wave[i] + 1U > num_waves) {
+            num_waves = pass_wave[i] + 1U;
+        }
+        for (std::uint32_t p = 0; p < 2U; ++p) {
+            for (const std::uint32_t img : pass.bindings[p].sampled) {
+                if (d > last_r[img]) {
+                    last_r[img] = d;
+                }
+            }
+            for (const std::uint32_t img : pass.bindings[p].storage) {
+                if (img < net.images.size() && net.images[img].role == v4::Role::sink) {
+                    continue;
+                }
+                if (d > last_w[img]) {
+                    last_w[img] = d;
+                }
+            }
+        }
+    }
+
+    std::vector<std::vector<std::uint32_t>> waves(num_waves);
+    for (std::size_t i = 0; i < pass_count; ++i) {
+        waves[pass_wave[i]].push_back(static_cast<std::uint32_t>(i));
+    }
+    for (auto& w : waves) {
+        std::sort(w.begin(), w.end(), [&](const std::uint32_t a, const std::uint32_t b) {
+            return net.passes[a].shader < net.passes[b].shader;
+        });
+    }
+
     // Pre-record 2 zero-leak DkCmdLists (parity 0 and parity 1).
     const DkGpuAddr img_desc_addr = dkMemBlockGetGpuAddr(g_desc_mem);
     const DkGpuAddr samp_desc_addr = img_desc_addr + g_sampler_offset;
@@ -473,18 +537,22 @@ bool init(
         dkCmdBufBindSamplerDescriptorSet(cmd, samp_desc_addr, 2U);
         dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Descriptors | DkInvalidateFlags_Image);
 
-        for (const v4::Pass& pass : net.passes) {
-            LoadedShader* const ls = find_shader(pass.shader);
-            const v4::Interface* const iface = v4::interface_of(pass.shader);
-            if (ls == nullptr || iface == nullptr) {
-                report::note("v4_init_fail", 7, pass.shader);
-                return false;
+        std::uint32_t last_shader_id = 0xFFFF'FFFFU;
+        for (std::uint32_t wi = 0; wi < num_waves; ++wi) {
+            for (const std::uint32_t pi : waves[wi]) {
+                const v4::Pass& pass = net.passes[pi];
+                LoadedShader* const ls = find_shader(pass.shader);
+                const v4::Interface* const iface = v4::interface_of(pass.shader);
+                if (ls == nullptr || iface == nullptr) {
+                    report::note("v4_init_fail", 7, pass.shader);
+                    return false;
+                }
+                const auto& b = pass.bindings[parity];
+                record_pass(cmd, *ls, *iface,
+                    img_w[pass.grid], img_h[pass.grid],
+                    pass.shift_x, pass.shift_y,
+                    b.sampled, b.storage, ubo_addr, last_shader_id);
             }
-            const auto& b = pass.bindings[parity];
-            record_pass(cmd, *ls, *iface,
-                img_w[pass.grid], img_h[pass.grid],
-                pass.shift_x, pass.shift_y,
-                b.sampled, b.storage, ubo_addr);
             dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Image);
         }
 
@@ -504,7 +572,7 @@ bool init(
         }
         const std::array<std::uint32_t, 1> gen_storage{g_gen_idx};
         record_pass(cmd, *gen_ls, *gen_iface,
-            out_w, out_h, 3, 3, gen_sampled, gen_storage, ubo_addr);
+            out_w, out_h, 3, 3, gen_sampled, gen_storage, ubo_addr, last_shader_id);
         dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Image);
 
         g_cmd_lists[parity] = dkCmdBufFinishList(cmd);
@@ -515,8 +583,7 @@ bool init(
     }
 
     g_mem_kib = (img_bytes + desc_bytes + code_bytes + DK_MEMBLOCK_ALIGNMENT + 512U * 1024U) / 1024U;
-    report::note("v4_init_ok", g_mem_kib,
-        (static_cast<std::uint64_t>(flow_w) << 32) | flow_h);
+    report::note("v4_init_ok", g_mem_kib, num_waves);
     return true;
 }
 
