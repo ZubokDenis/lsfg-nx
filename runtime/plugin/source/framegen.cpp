@@ -56,7 +56,7 @@ using AlignedAllocFn = void* (*)(std::size_t, std::size_t);
 
 // Boot heap for static constructors (__libc_init_array) and small metadata,
 // followed by a private game-thread arena handed to deko3d + std::vector.
-alignas(0x1000) std::uint8_t g_boot_heap[24U * 1024U]{};
+alignas(0x1000) std::uint8_t g_boot_heap[64U * 1024U]{};
 std::size_t g_boot_used{};
 std::uint8_t* g_big_heap{};
 std::size_t g_big_size{};
