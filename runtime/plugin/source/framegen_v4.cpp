@@ -39,7 +39,7 @@ enum class SlotKind : std::uint8_t {
 constexpr const char* cache_dir = "sdmc:/switch/lsfg-nx/cache-lsfg4";
 constexpr std::uint32_t v4_magic = 0x3447'4653U; // "SFG4"
 constexpr std::uint32_t max_shaders = 32;
-constexpr std::uint32_t max_slots = 32;
+constexpr std::uint32_t max_slots = 20;
 constexpr std::uint32_t descriptor_size = sizeof(DkImageDescriptor);
 constexpr std::uint32_t ubo_stride = 0x100U;
 

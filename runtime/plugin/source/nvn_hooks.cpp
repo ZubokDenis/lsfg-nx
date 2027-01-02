@@ -12,6 +12,7 @@
 
 #include <lsfg/instrument/presentation.hpp>
 
+#include <saltysd_core.h>
 #include <switch.h>
 
 #include <array>
@@ -104,7 +105,7 @@ constexpr std::size_t newlib_reent_tls_offset = 0x1f0;
 constexpr std::int64_t coexistence_start_delay_ns = 1'000'000'000LL;
 
 Thread g_coexistence_thread{};
-alignas(0x1000) std::array<std::byte, coexistence_stack_size> g_coexistence_stack{};
+void* g_coexistence_stack{};
 
 void report_coexistence_progress(const coexistence::Stage /*stage*/) noexcept {
 }
@@ -188,6 +189,19 @@ void coexistence_worker(void*) {
 }
 
 [[nodiscard]] ::Result start_coexistence_worker() noexcept {
+    if (g_coexistence_stack == nullptr) {
+        using AlignedAllocFn = void* (*)(std::size_t, std::size_t);
+        const auto alloc_fn = reinterpret_cast<AlignedAllocFn>(
+            SaltySDCore_FindSymbolBuiltin("aligned_alloc"));
+        if (alloc_fn == nullptr) {
+            return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+        }
+        g_coexistence_stack = alloc_fn(0x1000, coexistence_stack_size);
+        if (g_coexistence_stack == nullptr) {
+            return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+        }
+    }
+
     auto** const reent_slot = reinterpret_cast<_reent**>(
         static_cast<std::byte*>(armGetTls()) + newlib_reent_tls_offset);
     _reent* const saved_reent = *reent_slot;
@@ -196,8 +210,8 @@ void coexistence_worker(void*) {
     const ::Result created = threadCreate(&g_coexistence_thread,
         &coexistence_worker,
         nullptr,
-        g_coexistence_stack.data(),
-        g_coexistence_stack.size(),
+        g_coexistence_stack,
+        coexistence_stack_size,
         0x2f,
         -2);
     *reent_slot = saved_reent;

@@ -41,7 +41,7 @@ constexpr std::array<const char*, 6> preset_dirs{
 constexpr const char* fg_config_path = "sdmc:/switch/lsfg-nx/fg_config.txt";
 constexpr std::uint32_t default_preset = 4; // Quality 1:3
 constexpr std::uint32_t module_count = 25;
-constexpr std::size_t blob_capacity = 516U * 1024U;
+constexpr std::size_t blob_capacity = 512U * 1024U;
 constexpr std::uint32_t max_swapchain = 3;
 constexpr std::uint64_t tick_freq = 19'200'000ULL;
 constexpr std::uint64_t acquire_timeout_ns = 100'000'000ULL; // 100 ms
@@ -61,6 +61,38 @@ std::size_t g_boot_used{};
 std::uint8_t* g_big_heap{};
 std::size_t g_big_size{};
 std::size_t g_big_used{};
+std::size_t g_big_top{};
+
+DkResult dk_arena_alloc(
+    void* /*user*/, std::size_t alignment, const std::size_t size, void** const out) {
+    if (out == nullptr || g_big_heap == nullptr) {
+        return DkResult_OutOfMemory;
+    }
+    if (alignment < 16U) {
+        alignment = 16U;
+    }
+    if ((alignment & (alignment - 1U)) != 0U) {
+        return DkResult_BadInput;
+    }
+    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(g_big_heap);
+    const std::uintptr_t low = base + g_big_used;
+    const std::uintptr_t cur = base + g_big_top;
+    if (size > cur) {
+        *out = nullptr;
+        return DkResult_OutOfMemory;
+    }
+    const std::uintptr_t aligned = (cur - size) & ~(alignment - 1U);
+    if (aligned < low) {
+        *out = nullptr;
+        return DkResult_OutOfMemory;
+    }
+    g_big_top = aligned - base;
+    *out = reinterpret_cast<void*>(aligned);
+    return DkResult_Success;
+}
+
+void dk_arena_free(void* /*user*/, void* /*memory*/) {
+}
 
 // Preloaded cache bytes (manifest + 25 DKSH modules).
 std::array<std::uint8_t, blob_capacity> g_blob{};
@@ -125,7 +157,7 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
     const std::size_t need = static_cast<std::size_t>(incr);
     if (g_big_heap != nullptr) {
         const std::size_t aligned = (g_big_used + 15U) & ~static_cast<std::size_t>(15U);
-        if (aligned <= g_big_size && need <= g_big_size - aligned) {
+        if (aligned <= g_big_top && need <= g_big_top - aligned) {
             void* const ptr = g_big_heap + aligned;
             g_big_used = aligned + need;
             return ptr;
@@ -182,6 +214,7 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
             g_big_heap = static_cast<std::uint8_t*>(block);
             g_big_size = bytes;
             g_big_used = 0;
+            g_big_top = bytes;
             out_mb = bytes / (1024U * 1024U);
             return true;
         }
@@ -332,6 +365,9 @@ void init() noexcept {
     if (g_using_v4) {
         DkDeviceMaker dm;
         dkDeviceMakerDefaults(&dm);
+        dm.userData = nullptr;
+        dm.cbAlloc = &dk_arena_alloc;
+        dm.cbFree = &dk_arena_free;
         DkDevice dk_dev = dkDeviceCreate(&dm);
         if (dk_dev == nullptr) {
             report::note("fg_init", 0, 8);
@@ -429,6 +465,9 @@ void init() noexcept {
 
     DkDeviceMaker dm;
     dkDeviceMakerDefaults(&dm);
+    dm.userData = nullptr;
+    dm.cbAlloc = &dk_arena_alloc;
+    dm.cbFree = &dk_arena_free;
     DkDevice dk_dev = dkDeviceCreate(&dm);
     if (dk_dev == nullptr) {
         report::note("fg_init", 0, 8);
