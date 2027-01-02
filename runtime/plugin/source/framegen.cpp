@@ -543,12 +543,21 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
         return false;
     }
 
-    // Live On/Off switch controlled from the Ultrahand overlay.
+    // Live On/Off & debug switches controlled from the Ultrahand overlay.
+    const std::uint32_t live_flags = report::fg_live_flags();
+    if ((live_flags & 1U) == 0U && g_has_prev) {
+        g_has_prev = false;
+        report::set_fg_status(false, 0);
+        return false;
+    }
     if (!report::fg_live_enabled()) {
         g_has_prev = false;
         report::set_fg_status(false, 0);
         return false;
     }
+    const bool swap_order = (live_flags & (1U << 8U)) != 0U;
+    const bool alt_phase = (live_flags & (1U << 9U)) != 0U;
+    const std::uint32_t debug_view = (live_flags >> 10U) & 3U; // 0=Normal, 1=GenOnly, 2=RealOnly
 
     const std::uint32_t sw = g_swapchain[texture_index].layout.width;
     const std::uint32_t sh = g_swapchain[texture_index].layout.height;
@@ -584,9 +593,8 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
     }
 
     // 4. Generate intermediate frame N-0.5 via pre-recorded LSFG command list.
-    //    Use (g_real_frames - 1) so history[prev] is treated as OLD and
-    //    history[curr] is treated as NEW (matches test-pattern: hist 0=old, 1=new, phase=0).
-    const std::uint32_t phase = (g_real_frames - 1U) % g_cycle_len;
+    const std::uint32_t phase
+        = (alt_phase ? g_real_frames : (g_real_frames - 1U)) % g_cycle_len;
     dkQueueSubmitCommands(g_device->queue(), g_cmd_lists[phase]);
     dkQueueWaitIdle(g_device->queue());
     const std::uint64_t lsfg_us = ticks_to_us(armGetSystemTick() - t0);
@@ -595,18 +603,48 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
         return false;
     }
 
-    // 5. Wait until we can acquire the next slot for real frame N.
+    // Debug view 2: Real Only (skip extra present, show original real N).
+    if (debug_view == 2U) {
+        ++g_real_frames;
+        report::set_fg_status(true, static_cast<std::uint32_t>(lsfg_us));
+        return false;
+    }
+
+    // Debug view 1: Gen Only (replace slot with generated N-0.5, single present).
+    if (debug_view == 1U) {
+        if (run_copy(gen_img, &g_swapchain[texture_index].image,
+                g_fg_width, g_fg_height, sw, sh, need_scale)) {
+            cb.present(cb.queue, cb.window, static_cast<int>(texture_index));
+            ++g_real_frames;
+            ++g_generated_frames;
+            report::set_fg_status(true, static_cast<std::uint32_t>(lsfg_us));
+            return true;
+        }
+        ++g_real_frames;
+        return false;
+    }
+
+    // 5. Normal 2x presentation: either Gen->Real or Real->Gen.
     int next_idx = -1;
     bool have_next = false;
     if (cb.acquire != nullptr && cb.sync != nullptr && cb.sync_wait != nullptr) {
-        // Put generated frame N-0.5 into the current slot and present it first.
-        if (run_copy(gen_img, &g_swapchain[texture_index].image,
-                g_fg_width, g_fg_height, sw, sh, need_scale)) {
+        const auto write_gen = [&](const std::uint32_t slot) {
+            return run_copy(gen_img, &g_swapchain[slot].image,
+                g_fg_width, g_fg_height, sw, sh, need_scale);
+        };
+        const auto write_real = [&](const std::uint32_t slot) {
+            return run_copy(&g_real_image, &g_swapchain[slot].image, sw, sh, sw, sh, false);
+        };
+        const bool first_ok = swap_order ? write_real(texture_index) : write_gen(texture_index);
+        if (first_ok) {
             cb.present(cb.queue, cb.window, static_cast<int>(texture_index));
             if (cb.acquire(cb.window, cb.sync, &next_idx) == 0 && next_idx >= 0
                 && static_cast<std::uint32_t>(next_idx) < g_swapchain_count) {
                 (void)cb.sync_wait(cb.sync, acquire_timeout_ns);
-                if (run_copy(&g_real_image, &g_swapchain[next_idx].image, sw, sh, sw, sh, false)) {
+                const bool second_ok = swap_order
+                    ? write_gen(static_cast<std::uint32_t>(next_idx))
+                    : write_real(static_cast<std::uint32_t>(next_idx));
+                if (second_ok) {
                     cb.present(cb.queue, cb.window, next_idx);
                     have_next = true;
                 }

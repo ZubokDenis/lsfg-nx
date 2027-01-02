@@ -219,7 +219,14 @@ bool fg_live_enabled() noexcept {
     if (g_shared_reports == nullptr) {
         return true;
     }
-    return g_shared_reports->live_fg_enabled != 0U;
+    return (g_shared_reports->live_fg_enabled & 1U) != 0U;
+}
+
+std::uint32_t fg_live_flags() noexcept {
+    if (g_shared_reports == nullptr) {
+        return 0U;
+    }
+    return g_shared_reports->live_fg_enabled;
 }
 
 void set_fg_status(const bool active, const std::uint32_t frame_us) noexcept {

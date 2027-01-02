@@ -43,6 +43,9 @@ bool g_fg_enabled{true};
 std::uint32_t g_fg_preset{5}; // Quality 1:2
 bool g_fg_native_res{};
 std::uint32_t g_fg_model{};
+bool g_swap_order{};
+bool g_alt_phase{};
+std::uint32_t g_debug_view{}; // 0=Normal 60, 1=Gen Only, 2=Real Only
 bool g_fg_active{};
 std::uint32_t g_fg_frame_us{};
 bool g_has_runtime{};
@@ -303,7 +306,11 @@ void drain_reports() {
     g_has_runtime = true;
     g_fg_active = reports->live_fg_active != 0U;
     g_fg_frame_us = reports->live_frame_us;
-    g_fg_enabled = reports->live_fg_enabled != 0U;
+    const std::uint32_t lf = reports->live_fg_enabled;
+    g_fg_enabled = (lf & 1U) != 0U;
+    g_swap_order = (lf & (1U << 8U)) != 0U;
+    g_alt_phase = (lf & (1U << 9U)) != 0U;
+    g_debug_view = (lf >> 10U) & 3U;
     shmemClose(&memory);
 
     if (write_failed) {
@@ -314,16 +321,20 @@ void drain_reports() {
     }
 }
 
-void push_live_enabled(const bool enabled) {
+void push_live_flags() {
     Handle handle = INVALID_HANDLE;
     if (R_FAILED(get_shared_memory_handle(handle)) || handle == INVALID_HANDLE) {
         return;
     }
+    const std::uint32_t packed = (g_fg_enabled ? 1U : 0U)
+        | (g_swap_order ? (1U << 8U) : 0U)
+        | (g_alt_phase ? (1U << 9U) : 0U)
+        | ((g_debug_view & 3U) << 10U);
     SharedMemory memory{};
     shmemLoadRemote(&memory, handle, salty_shared_size, Perm_Rw);
     if (R_SUCCEEDED(shmemMap(&memory))) {
         if (auto* const reports = find_reports(memory); reports != nullptr) {
-            reports->live_fg_enabled = enabled ? 1U : 0U;
+            reports->live_fg_enabled = packed;
         }
     }
     shmemClose(&memory);
@@ -345,7 +356,7 @@ public:
             g_fg_enabled = !g_fg_enabled;
             toggle->setValue(g_fg_enabled ? "On" : "Off");
             save_fg_config();
-            push_live_enabled(g_fg_enabled);
+            push_live_flags();
             return true;
         });
         list->addItem(toggle);
@@ -386,6 +397,47 @@ public:
             return true;
         });
         list->addItem(model_item);
+
+        list->addItem(new tsl::elm::CategoryHeader("Debug (live)"));
+        auto* order_item = new tsl::elm::ListItem("Order",
+            g_swap_order ? "Real -> Gen" : "Gen -> Real");
+        order_item->setClickListener([order_item](const u64 keys) {
+            if ((keys & HidNpadButton_A) == 0) {
+                return false;
+            }
+            g_swap_order = !g_swap_order;
+            order_item->setValue(g_swap_order ? "Real -> Gen" : "Gen -> Real");
+            push_live_flags();
+            return true;
+        });
+        list->addItem(order_item);
+
+        auto* phase_item = new tsl::elm::ListItem("Phase",
+            g_alt_phase ? "Alt (f)" : "Normal (f-1)");
+        phase_item->setClickListener([phase_item](const u64 keys) {
+            if ((keys & HidNpadButton_A) == 0) {
+                return false;
+            }
+            g_alt_phase = !g_alt_phase;
+            phase_item->setValue(g_alt_phase ? "Alt (f)" : "Normal (f-1)");
+            push_live_flags();
+            return true;
+        });
+        list->addItem(phase_item);
+
+        static constexpr std::array<const char*, 3> view_names{
+            "Normal 60", "Gen Only", "Real Only"};
+        auto* view_item = new tsl::elm::ListItem("View", view_names[g_debug_view % 3U]);
+        view_item->setClickListener([view_item](const u64 keys) {
+            if ((keys & HidNpadButton_A) == 0) {
+                return false;
+            }
+            g_debug_view = (g_debug_view + 1U) % 3U;
+            view_item->setValue(view_names[g_debug_view]);
+            push_live_flags();
+            return true;
+        });
+        list->addItem(view_item);
 
         list->addItem(new tsl::elm::CategoryHeader("This Game"));
         if (g_current_tid != 0) {
