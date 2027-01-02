@@ -62,6 +62,8 @@ struct LoadedShader {
     std::array<SlotRecord, max_slots> slots{};
     const std::uint8_t* dksh_ptr{};
     std::uint32_t code_offset{};
+    std::uint32_t block_x{8};
+    std::uint32_t block_y{8};
     DkShader shader{};
 };
 
@@ -157,8 +159,6 @@ void record_pass(
     const v4::Interface& iface,
     const std::uint32_t grid_w,
     const std::uint32_t grid_h,
-    const std::uint8_t shift_x,
-    const std::uint8_t shift_y,
     const std::span<const std::uint32_t> sampled,
     const std::span<const std::uint32_t> storage,
     const DkGpuAddr ubo_addr,
@@ -202,8 +202,10 @@ void record_pass(
         dkCmdBufBindImages(cmd, DkStage_Compute, 0, img.data(), img_count);
     }
 
-    const std::uint32_t gx = (grid_w + (1U << shift_x) - 1U) >> shift_x;
-    const std::uint32_t gy = (grid_h + (1U << shift_y) - 1U) >> shift_y;
+    const std::uint32_t bx = ls.block_x != 0U ? ls.block_x : 8U;
+    const std::uint32_t by = ls.block_y != 0U ? ls.block_y : 8U;
+    const std::uint32_t gx = (grid_w + bx - 1U) / bx;
+    const std::uint32_t gy = (grid_h + by - 1U) / by;
     dkCmdBufDispatchCompute(cmd, gx, gy, 1);
 }
 
@@ -424,6 +426,12 @@ bool init(
     for (std::uint32_t i = 0; i < g_shader_count; ++i) {
         DkshFileHeader hdr{};
         std::memcpy(&hdr, g_shaders[i].dksh_ptr, sizeof(hdr));
+        if (hdr.programs_offset + 32U <= hdr.control_size) {
+            std::memcpy(&g_shaders[i].block_x,
+                g_shaders[i].dksh_ptr + hdr.programs_offset + 24U, 4);
+            std::memcpy(&g_shaders[i].block_y,
+                g_shaders[i].dksh_ptr + hdr.programs_offset + 28U, 4);
+        }
         code_cursor = align_up(code_cursor, DK_SHADER_CODE_ALIGNMENT);
         g_shaders[i].code_offset = static_cast<std::uint32_t>(code_cursor);
         code_cursor += hdr.code_size;
@@ -550,7 +558,6 @@ bool init(
                 const auto& b = pass.bindings[parity];
                 record_pass(cmd, *ls, *iface,
                     img_w[pass.grid], img_h[pass.grid],
-                    pass.shift_x, pass.shift_y,
                     b.sampled, b.storage, ubo_addr, last_shader_id);
             }
             dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Image);
@@ -572,7 +579,7 @@ bool init(
         }
         const std::array<std::uint32_t, 1> gen_storage{g_gen_idx};
         record_pass(cmd, *gen_ls, *gen_iface,
-            out_w, out_h, 3, 3, gen_sampled, gen_storage, ubo_addr, last_shader_id);
+            out_w, out_h, gen_sampled, gen_storage, ubo_addr, last_shader_id);
         dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Image);
 
         g_cmd_lists[parity] = dkCmdBufFinishList(cmd);
