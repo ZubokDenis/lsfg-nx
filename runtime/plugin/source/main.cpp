@@ -58,7 +58,8 @@ constexpr const char* imports_dump = "sdmc:/switch/lsfg-nx/imports.txt";
 // running at thirty frames a second.
 constexpr std::uint32_t trace_report_period = 1800;
 
-std::array<char, lsfg::profile::max_text_size> g_profile_text{};
+// All shipped profile.ini files are <512 bytes; keeping this at 2 KiB saves 6 KiB of .bss.
+std::array<char, 2048> g_profile_text{};
 lsfg::profile::Profile g_profile{};
 bool g_reporting_enabled{};
 bool g_verbose_trace{};
