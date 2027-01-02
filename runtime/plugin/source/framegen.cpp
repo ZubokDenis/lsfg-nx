@@ -38,7 +38,7 @@ constexpr std::array<const char*, 6> preset_dirs{
     "sdmc:/switch/lsfg-nx/cache/0c79891daed4f8a9f1d6693a33b161b3b39099cfd778dcdbb3525ad55c9c79fe", // Quality 1:2
 };
 constexpr const char* fg_config_path = "sdmc:/switch/lsfg-nx/fg_config.txt";
-constexpr std::uint32_t default_preset = 5; // Quality 1:2
+constexpr std::uint32_t default_preset = 4; // Quality 1:3
 constexpr std::uint32_t module_count = 25;
 constexpr std::size_t blob_capacity = 368U * 1024U;
 constexpr std::uint32_t max_swapchain = 3;
@@ -67,6 +67,9 @@ std::array<std::size_t, module_count> g_mod_offset{};
 std::array<std::size_t, module_count> g_mod_size{};
 bool g_preloaded{};
 bool g_start_enabled{true};
+bool g_start_swap_order{};
+bool g_start_alt_phase{true};
+std::uint32_t g_start_debug_view{};
 std::uint32_t g_preset{default_preset};
 
 struct SwapchainSlot {
@@ -456,6 +459,9 @@ void init() noexcept {
 
 void load_config() noexcept {
     g_start_enabled = true;
+    g_start_swap_order = false; // Gen -> Real
+    g_start_alt_phase = true;   // Alt (f)
+    g_start_debug_view = 0;     // Normal 60
     g_preset = default_preset;
     g_use_native_res = false;
     g_model_choice = 0;
@@ -464,15 +470,14 @@ void load_config() noexcept {
     if (file == nullptr) {
         return;
     }
-    std::array<char, 192> text{};
+    std::array<char, 256> text{};
     const std::size_t n = SaltySDCore_fread(text.data(), 1, text.size() - 1U, file);
     SaltySDCore_fclose(file);
     text[n] = '\0';
 
     const std::string_view view{text.data(), n};
     if (const std::size_t pos = view.find("enabled="); pos != std::string_view::npos) {
-        const char ch = view[pos + 8U];
-        g_start_enabled = (ch != '0');
+        g_start_enabled = (view[pos + 8U] != '0');
     }
     if (const std::size_t pos = view.find("preset="); pos != std::string_view::npos) {
         const char ch = view[pos + 7U];
@@ -486,11 +491,27 @@ void load_config() noexcept {
     if (const std::size_t pos = view.find("model="); pos != std::string_view::npos) {
         g_model_choice = (view[pos + 6U] == '1') ? 1U : 0U;
     }
+    if (const std::size_t pos = view.find("order="); pos != std::string_view::npos) {
+        g_start_swap_order = (view[pos + 6U] == '1');
+    }
+    if (const std::size_t pos = view.find("phase="); pos != std::string_view::npos) {
+        g_start_alt_phase = (view[pos + 6U] != '0');
+    }
+    if (const std::size_t pos = view.find("view="); pos != std::string_view::npos) {
+        const char ch = view[pos + 5U];
+        if (ch >= '0' && ch <= '2') {
+            g_start_debug_view = static_cast<std::uint32_t>(ch - '0');
+        }
+    }
 }
 
 bool preload() noexcept {
     load_config();
-    report::init_fg_control(g_start_enabled, g_preset);
+    const std::uint32_t initial_flags = (g_start_enabled ? 1U : 0U)
+        | (g_start_swap_order ? (1U << 8U) : 0U)
+        | (g_start_alt_phase ? (1U << 9U) : 0U)
+        | ((g_start_debug_view & 3U) << 10U);
+    report::init_fg_control(initial_flags, g_preset);
 
     const char* const cache_dir = preset_dirs[g_preset];
     std::size_t cursor = 0;

@@ -40,11 +40,11 @@ constexpr std::array<const char*, 2> model_names{
 
 std::string g_report_status{"not checked"};
 bool g_fg_enabled{true};
-std::uint32_t g_fg_preset{5}; // Quality 1:2
+std::uint32_t g_fg_preset{4}; // Quality 1:3
 bool g_fg_native_res{};
 std::uint32_t g_fg_model{};
 bool g_swap_order{};
-bool g_alt_phase{};
+bool g_alt_phase{true};
 std::uint32_t g_debug_view{}; // 0=Normal 60, 1=Gen Only, 2=Real Only
 bool g_fg_active{};
 std::uint32_t g_fg_frame_us{};
@@ -136,14 +136,17 @@ std::uint64_t g_current_tid{};
 
 void load_fg_config() {
     g_fg_enabled = true;
-    g_fg_preset = 5;
+    g_fg_preset = 4;
     g_fg_native_res = false;
     g_fg_model = 0;
+    g_swap_order = false;
+    g_alt_phase = true;
+    g_debug_view = 0;
     FILE* const file = std::fopen(fg_config_path, "rb");
     if (file == nullptr) {
         return;
     }
-    std::array<char, 192> text{};
+    std::array<char, 256> text{};
     const std::size_t n = std::fread(text.data(), 1, text.size() - 1U, file);
     std::fclose(file);
     text[n] = '\0';
@@ -163,6 +166,18 @@ void load_fg_config() {
     if (const std::size_t pos = view.find("model="); pos != std::string_view::npos) {
         g_fg_model = (view[pos + 6U] == '1') ? 1U : 0U;
     }
+    if (const std::size_t pos = view.find("order="); pos != std::string_view::npos) {
+        g_swap_order = (view[pos + 6U] == '1');
+    }
+    if (const std::size_t pos = view.find("phase="); pos != std::string_view::npos) {
+        g_alt_phase = (view[pos + 6U] != '0');
+    }
+    if (const std::size_t pos = view.find("view="); pos != std::string_view::npos) {
+        const char ch = view[pos + 5U];
+        if (ch >= '0' && ch <= '2') {
+            g_debug_view = static_cast<std::uint32_t>(ch - '0');
+        }
+    }
 }
 
 void save_fg_config() {
@@ -170,11 +185,15 @@ void save_fg_config() {
     if (file == nullptr) {
         return;
     }
-    std::fprintf(file, "enabled=%u\npreset=%u\nres=%u\nmodel=%u\n",
+    std::fprintf(file,
+        "enabled=%u\npreset=%u\nres=%u\nmodel=%u\norder=%u\nphase=%u\nview=%u\n",
         g_fg_enabled ? 1U : 0U,
         static_cast<unsigned>(g_fg_preset),
         g_fg_native_res ? 1U : 0U,
-        static_cast<unsigned>(g_fg_model));
+        static_cast<unsigned>(g_fg_model),
+        g_swap_order ? 1U : 0U,
+        g_alt_phase ? 1U : 0U,
+        static_cast<unsigned>(g_debug_view));
     std::fflush(file);
     std::fclose(file);
 }
@@ -407,6 +426,7 @@ public:
             }
             g_swap_order = !g_swap_order;
             order_item->setValue(g_swap_order ? "Real -> Gen" : "Gen -> Real");
+            save_fg_config();
             push_live_flags();
             return true;
         });
@@ -420,6 +440,7 @@ public:
             }
             g_alt_phase = !g_alt_phase;
             phase_item->setValue(g_alt_phase ? "Alt (f)" : "Normal (f-1)");
+            save_fg_config();
             push_live_flags();
             return true;
         });
@@ -434,6 +455,7 @@ public:
             }
             g_debug_view = (g_debug_view + 1U) % 3U;
             view_item->setValue(view_names[g_debug_view]);
+            save_fg_config();
             push_live_flags();
             return true;
         });
