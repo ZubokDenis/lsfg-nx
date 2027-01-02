@@ -7,9 +7,6 @@
 
 #include <lsfg/lsfg4.hpp>
 
-#include <lsfg/common/dksh.hpp>
-#include <lsfg/common/translate.hpp>
-
 #include <saltysd_core.h>
 
 #include <algorithm>
@@ -22,6 +19,21 @@
 
 namespace lsfg::plugin::framegen_v4 {
 namespace {
+
+struct DkshFileHeader {
+    std::uint32_t magic{};
+    std::uint32_t header_size{};
+    std::uint32_t control_size{};
+    std::uint32_t code_size{};
+    std::uint32_t programs_offset{};
+    std::uint32_t program_count{};
+};
+
+enum class SlotKind : std::uint8_t {
+    uniform_buffer = 0,
+    texture = 1,
+    storage_image = 2,
+};
 
 constexpr const char* cache_dir = "sdmc:/switch/lsfg-nx/cache-lsfg4";
 constexpr std::uint32_t v4_magic = 0x3447'4653U; // "SFG4"
@@ -159,17 +171,17 @@ void record_pass(
 
     for (std::uint32_t i = 0; i < ls.rec.slot_count; ++i) {
         const SlotRecord& s = ls.slots[i];
-        const auto kind = static_cast<translate::SlotKind>(s.kind);
-        if (kind == translate::SlotKind::uniform_buffer) {
+        const auto kind = static_cast<SlotKind>(s.kind);
+        if (kind == SlotKind::uniform_buffer) {
             dkCmdBufBindUniformBuffer(cmd, DkStage_Compute, s.slot, ubo_addr, ubo_stride);
-        } else if (kind == translate::SlotKind::texture) {
+        } else if (kind == SlotKind::texture) {
             const std::uint32_t ord = s.spirv_binding >= 32U ? (s.spirv_binding - 32U) : s.spirv_binding;
             if (ord < sampled.size()) {
                 const std::uint32_t samp = sampler_index_for(iface, s.spirv_sampler_binding);
                 tex[s.slot] = dkMakeTextureHandle(g_sampled_desc[sampled[ord]], samp);
                 tex_count = std::max(tex_count, static_cast<std::uint32_t>(s.slot) + 1U);
             }
-        } else if (kind == translate::SlotKind::storage_image) {
+        } else if (kind == SlotKind::storage_image) {
             const std::uint32_t ord = s.spirv_binding >= 48U ? (s.spirv_binding - 48U) : s.spirv_binding;
             if (ord < storage.size()) {
                 img[s.slot] = dkMakeImageHandle(g_storage_desc[storage[ord]]);
@@ -405,7 +417,7 @@ bool init(
     // Shader code memory.
     std::uint64_t code_cursor = 0;
     for (std::uint32_t i = 0; i < g_shader_count; ++i) {
-        dksh::FileHeader hdr{};
+        DkshFileHeader hdr{};
         std::memcpy(&hdr, g_shaders[i].dksh_ptr, sizeof(hdr));
         code_cursor = align_up(code_cursor, DK_SHADER_CODE_ALIGNMENT);
         g_shaders[i].code_offset = static_cast<std::uint32_t>(code_cursor);
@@ -423,7 +435,7 @@ bool init(
     }
     auto* const code_base = static_cast<std::uint8_t*>(dkMemBlockGetCpuAddr(g_code_mem));
     for (std::uint32_t i = 0; i < g_shader_count; ++i) {
-        dksh::FileHeader hdr{};
+        DkshFileHeader hdr{};
         std::memcpy(&hdr, g_shaders[i].dksh_ptr, sizeof(hdr));
         std::memcpy(code_base + g_shaders[i].code_offset,
             g_shaders[i].dksh_ptr + hdr.control_size, hdr.code_size);
