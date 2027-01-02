@@ -13,6 +13,7 @@
 #include <lsfg/instrument/presentation.hpp>
 
 #include <saltysd_core.h>
+#include <saltysd_dynamic.h>
 #include <switch.h>
 
 #include <array>
