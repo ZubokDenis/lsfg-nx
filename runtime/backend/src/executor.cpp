@@ -195,9 +195,9 @@ void Executor::begin() noexcept {
         commands_, resources_->image_descriptor_set(), descriptors.image_descriptors);
     dkCmdBufBindSamplerDescriptorSet(
         commands_, resources_->sampler_descriptor_set(), sampler_descriptor_count);
-    // Nothing carries over from the list before this one.
-    dkCmdBufBarrier(
-        commands_, DkBarrier_None, DkInvalidateFlags_Descriptors | DkInvalidateFlags_Image);
+    // Wait for prior 2D-engine copies/blits to finish and flush L2 before compute reads.
+    dkCmdBufBarrier(commands_, DkBarrier_Full,
+        DkInvalidateFlags_Descriptors | DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
 }
 
 ErrorCode Executor::record(const std::uint32_t dispatch, const std::uint32_t phase) {

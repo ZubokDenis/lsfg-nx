@@ -49,10 +49,16 @@ constexpr std::uint64_t acquire_timeout_ns = 100'000'000ULL; // 100 ms
 constexpr std::uint32_t min_gpu_clock_hz = 240'000'000U;    // auto-pause FG below 240 MHz
 constexpr std::uint32_t gpu_poll_period = 15U;              // check ~2x/sec at 30 FPS
 
-std::uint32_t g_gpu_poll_countdown{};
-bool g_gpu_clock_ok{true};
-bool g_gpu_clk_logged{};
-bool g_gpu_clk_unavailable{};
+struct GpuClkState {
+    ClkrstSession session{};
+    std::uint32_t countdown{};
+    bool initialized{};
+    bool session_open{};
+    bool clock_ok{true};
+    bool logged{};
+    bool unavailable{};
+};
+GpuClkState* g_gpu_clk{};
 
 std::uint32_t g_fg_width = 1280;
 std::uint32_t g_fg_height = 720;
@@ -147,8 +153,21 @@ std::uint32_t g_cycle_len{};
 backend::Plan* g_plan{};
 backend::Schedule* g_schedule{};
 cache::Loaded* g_cache{};
-DkMemBlock g_copy_cmd_mem{};
-DkCmdBuf g_copy_cmd{};
+// Pre-recorded copy/blit command lists (heap-allocated to keep .bss under 0xfa000)
+// so each frame submits pre_backup + lsfg + guard + gen_out with only 1 WaitIdle.
+constexpr std::uint32_t copy_slice_bytes = DK_MEMBLOCK_ALIGNMENT; // 4 KiB per list
+constexpr std::uint32_t copy_slice_count
+    = 2U * max_swapchain   // pre_backup[hist][slot]
+    + 2U * max_swapchain   // gen_out[guard_on][slot]
+    + max_swapchain;       // restore[slot]
+struct CopyLists {
+    DkMemBlock cmd_mem{};
+    DkCmdBuf cmd{};
+    std::array<std::array<DkCmdList, max_swapchain>, 2> pre_backup{};
+    std::array<std::array<DkCmdList, max_swapchain>, 2> gen_out{};
+    std::array<DkCmdList, max_swapchain> restore{};
+};
+CopyLists* g_copies{};
 
 // Backup of the current real 1080p frame so we can present generated N-0.5
 // on slot `index` and real N on the next acquired slot without overwriting it.
@@ -186,44 +205,50 @@ struct GuardState {
 GuardState* g_guard{};
 
 [[nodiscard]] bool read_gpu_clock_hz(std::uint32_t& out_hz) noexcept {
-    if (g_gpu_clk_unavailable) {
+    if (g_gpu_clk == nullptr || g_gpu_clk->unavailable) {
         return false;
     }
-    if (R_FAILED(clkrstInitialize())) {
-        g_gpu_clk_unavailable = true;
-        report::note("gpu_clk_unavail", 1, 0);
-        return false;
+    if (!g_gpu_clk->initialized) {
+        if (R_FAILED(clkrstInitialize())) {
+            g_gpu_clk->unavailable = true;
+            report::note("gpu_clk_unavail", 1, 0);
+            return false;
+        }
+        g_gpu_clk->initialized = true;
     }
-    ClkrstSession ses{};
-    bool ok = false;
-    if (R_SUCCEEDED(clkrstOpenSession(&ses, PcvModuleId_GPU, 3))) {
-        ok = R_SUCCEEDED(clkrstGetClockRate(&ses, &out_hz));
-        clkrstCloseSession(&ses);
-    } else {
-        g_gpu_clk_unavailable = true;
-        report::note("gpu_clk_unavail", 2, 0);
+    if (!g_gpu_clk->session_open) {
+        if (R_FAILED(clkrstOpenSession(&g_gpu_clk->session, PcvModuleId_GPU, 3))) {
+            g_gpu_clk->unavailable = true;
+            clkrstExit();
+            g_gpu_clk->initialized = false;
+            report::note("gpu_clk_unavail", 2, 0);
+            return false;
+        }
+        g_gpu_clk->session_open = true;
     }
-    clkrstExit();
-    return ok;
+    return R_SUCCEEDED(clkrstGetClockRate(&g_gpu_clk->session, &out_hz));
 }
 
 [[nodiscard]] bool check_gpu_clock_ok() noexcept {
-    if (g_gpu_poll_countdown != 0U) {
-        --g_gpu_poll_countdown;
-        return g_gpu_clock_ok;
+    if (g_gpu_clk == nullptr) {
+        return true;
     }
-    g_gpu_poll_countdown = gpu_poll_period;
+    if (g_gpu_clk->countdown != 0U) {
+        --g_gpu_clk->countdown;
+        return g_gpu_clk->clock_ok;
+    }
+    g_gpu_clk->countdown = gpu_poll_period;
     std::uint32_t hz = 0;
     if (!read_gpu_clock_hz(hz)) {
-        g_gpu_clock_ok = true; // fail-safe: don't permanently disable FG if clkrst is blocked
+        g_gpu_clk->clock_ok = true; // fail-safe: don't permanently disable FG if clkrst is blocked
         return true;
     }
     const bool ok = (hz >= min_gpu_clock_hz);
-    if (!g_gpu_clk_logged || ok != g_gpu_clock_ok) {
-        g_gpu_clk_logged = true;
+    if (!g_gpu_clk->logged || ok != g_gpu_clk->clock_ok) {
+        g_gpu_clk->logged = true;
         report::note("gpu_clk_gate", hz / 1'000'000U, ok ? 1ULL : 0ULL);
     }
-    g_gpu_clock_ok = ok;
+    g_gpu_clk->clock_ok = ok;
     return ok;
 }
 
@@ -393,14 +418,15 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
     return true;
 }
 
-[[nodiscard]] bool run_copy(
+[[nodiscard]] DkCmdList record_copy_list(
+    CopyLists& c, const std::uint32_t slice_idx,
     const DkImage* const src, const DkImage* const dst,
     const std::uint32_t sw, const std::uint32_t sh,
     const std::uint32_t dw, const std::uint32_t dh,
     const bool blit) noexcept {
-    dkCmdBufClear(g_copy_cmd);
-    dkCmdBufAddMemory(g_copy_cmd, g_copy_cmd_mem, 0, DK_MEMBLOCK_ALIGNMENT);
-    dkCmdBufBarrier(g_copy_cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    dkCmdBufClear(c.cmd);
+    dkCmdBufAddMemory(c.cmd, c.cmd_mem, slice_idx * copy_slice_bytes, copy_slice_bytes);
+    dkCmdBufBarrier(c.cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
     DkImageView sv;
     dkImageViewDefaults(&sv, src);
     DkImageView dv;
@@ -408,18 +434,112 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
     const DkImageRect sr{0, 0, 0, sw, sh, 1};
     const DkImageRect dr{0, 0, 0, dw, dh, 1};
     if (blit) {
-        dkCmdBufBlitImage(g_copy_cmd, &sv, &sr, &dv, &dr, DkBlitFlag_FilterLinear, 0);
+        dkCmdBufBlitImage(c.cmd, &sv, &sr, &dv, &dr, DkBlitFlag_FilterLinear, 0);
     } else {
-        dkCmdBufCopyImage(g_copy_cmd, &sv, &sr, &dv, &dr, 0);
+        dkCmdBufCopyImage(c.cmd, &sv, &sr, &dv, &dr, 0);
     }
-    dkCmdBufBarrier(g_copy_cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
-    const DkCmdList list = dkCmdBufFinishList(g_copy_cmd);
-    if (list == 0) {
+    dkCmdBufBarrier(c.cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    return dkCmdBufFinishList(c.cmd);
+}
+
+[[nodiscard]] DkCmdList record_pre_backup_list(
+    CopyLists& c, const std::uint32_t slice_idx,
+    const DkImage* const src, const DkImage* const hist_dst,
+    const std::uint32_t sw, const std::uint32_t sh,
+    const std::uint32_t dw, const std::uint32_t dh,
+    const bool blit) noexcept {
+    dkCmdBufClear(c.cmd);
+    dkCmdBufAddMemory(c.cmd, c.cmd_mem, slice_idx * copy_slice_bytes, copy_slice_bytes);
+    dkCmdBufBarrier(c.cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    DkImageView sv;
+    dkImageViewDefaults(&sv, src);
+    DkImageView hv;
+    dkImageViewDefaults(&hv, hist_dst);
+    DkImageView rv;
+    dkImageViewDefaults(&rv, &g_real_image);
+    const DkImageRect sr{0, 0, 0, sw, sh, 1};
+    const DkImageRect hr{0, 0, 0, dw, dh, 1};
+    if (blit) {
+        dkCmdBufBlitImage(c.cmd, &sv, &sr, &hv, &hr, DkBlitFlag_FilterLinear, 0);
+    } else {
+        dkCmdBufCopyImage(c.cmd, &sv, &sr, &hv, &hr, 0);
+    }
+    dkCmdBufCopyImage(c.cmd, &sv, &sr, &rv, &sr, 0);
+    dkCmdBufBarrier(c.cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    return dkCmdBufFinishList(c.cmd);
+}
+
+[[nodiscard]] bool build_copy_lists(const DkDevice device) noexcept {
+    g_copies = new CopyLists();
+    CopyLists& c = *g_copies;
+    DkMemBlockMaker cm;
+    dkMemBlockMakerDefaults(&cm, device, copy_slice_count * copy_slice_bytes);
+    cm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    c.cmd_mem = dkMemBlockCreate(&cm);
+    DkCmdBufMaker cbm;
+    dkCmdBufMakerDefaults(&cbm, device);
+    c.cmd = dkCmdBufCreate(&cbm);
+    if (c.cmd_mem == nullptr || c.cmd == nullptr) {
         return false;
     }
-    dkQueueSubmitCommands(g_device->queue(), list);
-    dkQueueWaitIdle(g_device->queue());
-    return !dkQueueIsInErrorState(g_device->queue());
+
+    const DkImage* const gen_img = g_using_v4
+        ? framegen_v4::generated_image()
+        : g_resources->image(g_generated_image_idx);
+    if (gen_img == nullptr) {
+        return false;
+    }
+    const DkImage* const guard_img
+        = (g_guard != nullptr && g_guard->ready) ? &g_guard->image : nullptr;
+
+    std::uint32_t slice = 0;
+    for (std::uint32_t h = 0; h < 2U; ++h) {
+        const DkImage* const hist_dst = g_using_v4
+            ? framegen_v4::frame_image(h)
+            : g_resources->image(h);
+        if (hist_dst == nullptr) {
+            return false;
+        }
+        for (std::uint32_t s = 0; s < g_swapchain_count; ++s) {
+            const std::uint32_t sw = g_swapchain[s].layout.width;
+            const std::uint32_t sh = g_swapchain[s].layout.height;
+            const bool need_scale = (sw != g_fg_width || sh != g_fg_height);
+            c.pre_backup[h][s] = record_pre_backup_list(
+                c, slice++, &g_swapchain[s].image, hist_dst,
+                sw, sh, g_fg_width, g_fg_height, need_scale);
+            if (c.pre_backup[h][s] == 0) {
+                return false;
+            }
+        }
+    }
+    for (std::uint32_t s = 0; s < g_swapchain_count; ++s) {
+        const std::uint32_t sw = g_swapchain[s].layout.width;
+        const std::uint32_t sh = g_swapchain[s].layout.height;
+        const bool need_scale = (sw != g_fg_width || sh != g_fg_height);
+        c.gen_out[0][s] = record_copy_list(
+            c, slice++, gen_img, &g_swapchain[s].image,
+            g_fg_width, g_fg_height, sw, sh, need_scale);
+        if (c.gen_out[0][s] == 0) {
+            return false;
+        }
+        if (guard_img != nullptr) {
+            c.gen_out[1][s] = record_copy_list(
+                c, slice++, guard_img, &g_swapchain[s].image,
+                g_fg_width, g_fg_height, sw, sh, need_scale);
+            if (c.gen_out[1][s] == 0) {
+                return false;
+            }
+        } else {
+            c.gen_out[1][s] = c.gen_out[0][s];
+        }
+        c.restore[s] = record_copy_list(
+            c, slice++, &g_real_image, &g_swapchain[s].image,
+            sw, sh, sw, sh, false);
+        if (c.restore[s] == 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 [[nodiscard]] bool init_guard(const DkDevice device) noexcept {
@@ -499,10 +619,11 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
     dkSamplerDescriptorInitialize(
         reinterpret_cast<DkSamplerDescriptor*>(table + samp_off), &samp);
 
-    // Uniform buffer (width, height, mode, pad).
+    // Uniform buffer (width, height, mode, pad). Uncached at both ends so live
+    // overlay toggles take effect immediately without stale L2 cache reads.
     DkMemBlockMaker umm;
     dkMemBlockMakerDefaults(&umm, device, DK_MEMBLOCK_ALIGNMENT);
-    umm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    umm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached;
     g.ubo_mem = dkMemBlockCreate(&umm);
     if (g.ubo_mem == nullptr) {
         report::note("guard_init_fail", 6, 0);
@@ -557,7 +678,8 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
         dkCmdBufAddMemory(cmd, g.cmd_mem[parity], 0, DK_MEMBLOCK_ALIGNMENT);
         dkCmdBufBindImageDescriptorSet(cmd, img_desc_addr, 4U);
         dkCmdBufBindSamplerDescriptorSet(cmd, samp_desc_addr, 1U);
-        dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Descriptors | DkInvalidateFlags_Image);
+        dkCmdBufBarrier(cmd, DkBarrier_Full,
+            DkInvalidateFlags_Descriptors | DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
         const DkShader* const sp = &g.shader;
         dkCmdBufBindShaders(cmd, DkStageFlag_Compute, &sp, 1);
         dkCmdBufBindUniformBuffer(cmd, DkStage_Compute, 0, ubo_addr, 0x100U);
@@ -570,7 +692,7 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
         dkCmdBufBindTextures(cmd, DkStage_Compute, 0, tex.data(), 3U);
         dkCmdBufBindImages(cmd, DkStage_Compute, 0, out_img.data(), 1U);
         dkCmdBufDispatchCompute(cmd, gx, gy, 1U);
-        dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Image);
+        dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
         g.lists[parity] = dkCmdBufFinishList(cmd);
         if (g.lists[parity] == 0) {
             report::note("guard_init_fail", 10, parity);
@@ -658,14 +780,8 @@ void init() noexcept {
             return;
         }
         (void)init_guard(g_device->handle());
-        DkMemBlockMaker cm;
-        dkMemBlockMakerDefaults(&cm, g_device->handle(), DK_MEMBLOCK_ALIGNMENT);
-        cm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
-        g_copy_cmd_mem = dkMemBlockCreate(&cm);
-        DkCmdBufMaker cbm;
-        dkCmdBufMakerDefaults(&cbm, g_device->handle());
-        g_copy_cmd = dkCmdBufCreate(&cbm);
-        if (g_copy_cmd_mem == nullptr || g_copy_cmd == nullptr) {
+        g_gpu_clk = new GpuClkState();
+        if (!build_copy_lists(g_device->handle())) {
             report::note("fg_init", 0, 14);
             return;
         }
@@ -790,15 +906,9 @@ void init() noexcept {
     }
 
     (void)init_guard(g_device->handle());
+    g_gpu_clk = new GpuClkState();
 
-    DkMemBlockMaker cm;
-    dkMemBlockMakerDefaults(&cm, g_device->handle(), DK_MEMBLOCK_ALIGNMENT);
-    cm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
-    g_copy_cmd_mem = dkMemBlockCreate(&cm);
-    DkCmdBufMaker cbm;
-    dkCmdBufMakerDefaults(&cbm, g_device->handle());
-    g_copy_cmd = dkCmdBufCreate(&cbm);
-    if (g_copy_cmd_mem == nullptr || g_copy_cmd == nullptr) {
+    if (!build_copy_lists(g_device->handle())) {
         report::note("fg_init", 0, 14);
         return;
     }
@@ -956,18 +1066,17 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
     const std::uint32_t debug_view = (live_flags >> 10U) & 3U; // 0=Normal, 1=GenOnly, 2=RealOnly
     const std::uint32_t guard_mode = (live_flags >> 12U) & 3U; // 0=Off, 1=Border, 2=Full, 3=Strong
 
-    const std::uint32_t sw = g_swapchain[texture_index].layout.width;
-    const std::uint32_t sh = g_swapchain[texture_index].layout.height;
-    const std::uint32_t hist_slot = g_real_frames & 1U;
-    const DkImage* const hist_dst = g_using_v4
-        ? framegen_v4::frame_image(hist_slot)
-        : g_resources->image(hist_slot);
-    const DkImage* const gen_img = g_using_v4
-        ? framegen_v4::generated_image()
-        : g_resources->image(g_generated_image_idx);
-    if (hist_dst == nullptr || gen_img == nullptr) {
+    if (g_copies == nullptr) {
         return false;
     }
+    const std::uint32_t hist_slot = g_real_frames & 1U;
+    const DkCmdList pre_list = g_copies->pre_backup[hist_slot][texture_index];
+    if (pre_list == 0) {
+        return false;
+    }
+
+    const DkQueue q = g_device->queue();
+    const std::uint64_t t_entry = armGetSystemTick();
 
     // 1. Wait for RDR's GPU work on this real frame to finish.
     if (cb.queue_finish != nullptr) {
@@ -975,58 +1084,56 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
     }
 
     const std::uint64_t t0 = armGetSystemTick();
+    const std::uint64_t finish_us = ticks_to_us(t0 - t_entry);
 
-    // 2. Copy/downscale real frame N into LSFG history[hist_slot].
-    const bool need_scale = (sw != g_fg_width || sh != g_fg_height);
-    if (!run_copy(&g_swapchain[texture_index].image, hist_dst, sw, sh, g_fg_width, g_fg_height, need_scale)) {
-        return false;
-    }
+    // 2. Downscale real frame N into history[hist_slot] AND back up real N
+    //    in one pre-recorded list (1 Barrier_Full instead of 4).
+    dkQueueSubmitCommands(q, pre_list);
 
     if (!g_has_prev) {
+        dkQueueFlush(q);
+        dkQueueWaitIdle(q);
         g_has_prev = true;
         ++g_real_frames;
         return false;
     }
 
-    // 3. Back up real frame N before overwriting swapchain slot for N-0.5.
-    if (!run_copy(&g_swapchain[texture_index].image, &g_real_image, sw, sh, sw, sh, false)) {
-        return false;
-    }
-
-    // 4. Generate intermediate frame N-0.5 via pre-recorded LSFG command list.
-    const DkCmdList list = g_using_v4
+    // 3. Queue LSFG generation immediately after pre_backup (no WaitIdle in between).
+    //    Executor::begin() emits Barrier_Full + L2/Image/Descriptor invalidate.
+    const DkCmdList lsfg_list = g_using_v4
         ? framegen_v4::cmd_list(hist_slot)
         : g_cmd_lists[(alt_phase ? g_real_frames : (g_real_frames - 1U)) % g_cycle_len];
-    dkQueueSubmitCommands(g_device->queue(), list);
-    dkQueueWaitIdle(g_device->queue());
-    if (dkQueueIsInErrorState(g_device->queue())) {
-        ++g_real_frames;
-        return false;
-    }
+    dkQueueSubmitCommands(q, lsfg_list);
 
-    // 4b. LSFG Guard v1 post-process (repairs border halos & static foreground/HUD).
-    const DkImage* out_gen_img = gen_img;
-    if (guard_mode != 0U && g_guard != nullptr && g_guard->ready && debug_view != 2U) {
+    // 4. Optional LSFG Guard v3 post-process (Barrier_Full at both ends).
+    const bool use_guard
+        = (guard_mode != 0U && g_guard != nullptr && g_guard->ready && debug_view != 2U);
+    if (use_guard) {
         update_guard_mode(guard_mode);
-        dkQueueSubmitCommands(g_device->queue(), g_guard->lists[hist_slot]);
-        dkQueueWaitIdle(g_device->queue());
-        if (!dkQueueIsInErrorState(g_device->queue())) {
-            out_gen_img = &g_guard->image;
-        }
+        dkQueueSubmitCommands(q, g_guard->lists[hist_slot]);
     }
-    const std::uint64_t lsfg_us = ticks_to_us(armGetSystemTick() - t0);
+    const std::uint32_t guard_idx = use_guard ? 1U : 0U;
 
-    // Debug view 2: Real Only (skip extra present, show original real N).
+    // Debug view 2: Real Only (keep history fresh, show original real N).
     if (debug_view == 2U) {
+        dkQueueFlush(q);
+        dkQueueWaitIdle(q);
+        const std::uint64_t lsfg_us = ticks_to_us(armGetSystemTick() - t0);
         ++g_real_frames;
         report::set_fg_status(true, static_cast<std::uint32_t>(lsfg_us));
         return false;
     }
 
-    // Debug view 1: Gen Only (replace slot with generated N-0.5, single present).
+    // Debug view 1: Gen Only (write generated N-0.5 into slot, single wait & present).
     if (debug_view == 1U) {
-        if (run_copy(out_gen_img, &g_swapchain[texture_index].image,
-                g_fg_width, g_fg_height, sw, sh, need_scale)) {
+        const DkCmdList gen_list = g_copies->gen_out[guard_idx][texture_index];
+        if (gen_list != 0) {
+            dkQueueSubmitCommands(q, gen_list);
+        }
+        dkQueueFlush(q);
+        dkQueueWaitIdle(q);
+        const std::uint64_t lsfg_us = ticks_to_us(armGetSystemTick() - t0);
+        if (gen_list != 0 && !dkQueueIsInErrorState(q)) {
             cb.present(cb.queue, cb.window, static_cast<int>(texture_index));
             ++g_real_frames;
             ++g_generated_frames;
@@ -1037,46 +1144,67 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
         return false;
     }
 
-    // 5. Normal 2x presentation: either Gen->Real or Real->Gen.
-    int next_idx = -1;
-    bool have_next = false;
-    if (cb.acquire != nullptr && cb.sync != nullptr && cb.sync_wait != nullptr) {
-        const auto write_gen = [&](const std::uint32_t slot) {
-            return run_copy(out_gen_img, &g_swapchain[slot].image,
-                g_fg_width, g_fg_height, sw, sh, need_scale);
-        };
-        const auto write_real = [&](const std::uint32_t slot) {
-            return run_copy(&g_real_image, &g_swapchain[slot].image, sw, sh, sw, sh, false);
-        };
-        const bool first_ok = swap_order ? write_real(texture_index) : write_gen(texture_index);
-        if (first_ok) {
-            cb.present(cb.queue, cb.window, static_cast<int>(texture_index));
-            if (cb.acquire(cb.window, cb.sync, &next_idx) == 0 && next_idx >= 0
-                && static_cast<std::uint32_t>(next_idx) < g_swapchain_count) {
-                (void)cb.sync_wait(cb.sync, acquire_timeout_ns);
-                const bool second_ok = swap_order
-                    ? write_gen(static_cast<std::uint32_t>(next_idx))
-                    : write_real(static_cast<std::uint32_t>(next_idx));
-                if (second_ok) {
-                    cb.present(cb.queue, cb.window, next_idx);
-                    have_next = true;
-                }
-            }
-        }
-    }
-
-    if (!have_next) {
-        // Fallback: restore real frame N into current slot and let caller present it.
-        (void)run_copy(&g_real_image, &g_swapchain[texture_index].image, sw, sh, sw, sh, false);
+    // 5. Batched 2x presentation in strict NVN FIFO order with g_real_image backup.
+    //    Replaces 6 dkQueueWaitIdle stalls with 2 (1 before first present, 1 after acquire).
+    const bool can_double = (cb.acquire != nullptr && cb.sync != nullptr && cb.sync_wait != nullptr);
+    if (!can_double) {
+        dkQueueFlush(q);
+        dkQueueWaitIdle(q);
         ++g_real_frames;
         return false;
     }
 
+    if (!swap_order) {
+        const DkCmdList gen_list = g_copies->gen_out[guard_idx][texture_index];
+        if (gen_list != 0) {
+            dkQueueSubmitCommands(q, gen_list);
+        }
+    }
+    dkQueueFlush(q);
+    dkQueueWaitIdle(q);
+    const std::uint64_t t1 = armGetSystemTick();
+    const std::uint64_t batch_us = ticks_to_us(t1 - t0);
+    if (dkQueueIsInErrorState(q)) {
+        if (!swap_order && g_copies->restore[texture_index] != 0) {
+            dkQueueSubmitCommands(q, g_copies->restore[texture_index]);
+            dkQueueFlush(q);
+            dkQueueWaitIdle(q);
+        }
+        ++g_real_frames;
+        return false;
+    }
+
+    cb.present(cb.queue, cb.window, static_cast<int>(texture_index));
+    std::uint64_t acq_us = 0;
+    std::uint64_t restore_us = 0;
+    int next_idx = -1;
+    if (cb.acquire(cb.window, cb.sync, &next_idx) == 0 && next_idx >= 0
+        && static_cast<std::uint32_t>(next_idx) < g_swapchain_count) {
+        (void)cb.sync_wait(cb.sync, acquire_timeout_ns);
+        const std::uint64_t t2 = armGetSystemTick();
+        acq_us = ticks_to_us(t2 - t1);
+        const DkCmdList second_list = swap_order
+            ? g_copies->gen_out[guard_idx][static_cast<std::uint32_t>(next_idx)]
+            : g_copies->restore[static_cast<std::uint32_t>(next_idx)];
+        if (second_list != 0) {
+            dkQueueSubmitCommands(q, second_list);
+            dkQueueFlush(q);
+            dkQueueWaitIdle(q);
+            restore_us = ticks_to_us(armGetSystemTick() - t2);
+            if (!dkQueueIsInErrorState(q)) {
+                cb.present(cb.queue, cb.window, next_idx);
+            }
+        }
+    }
+
     ++g_real_frames;
     ++g_generated_frames;
-    report::set_fg_status(true, static_cast<std::uint32_t>(lsfg_us));
+    report::set_fg_status(true, static_cast<std::uint32_t>(batch_us));
     if (g_generated_frames == 1U || (g_generated_frames % 120U) == 0U) {
-        report::note("fg_live", g_generated_frames, lsfg_us);
+        report::note("fg_live", g_generated_frames, batch_us);
+        const std::uint64_t a = ((finish_us & 0xFFFF'FFFFULL) << 32) | (batch_us & 0xFFFF'FFFFULL);
+        const std::uint64_t b = ((acq_us & 0xFFFF'FFFFULL) << 32) | (restore_us & 0xFFFF'FFFFULL);
+        report::note("fg_prof", a, b);
     }
     return true;
 }
