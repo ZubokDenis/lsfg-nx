@@ -36,6 +36,8 @@ add_executable(
     source/deferred.cpp
     source/deferred_thunk.s
     source/framegen.cpp
+    source/framegen_v4.cpp
+    ../../third_party/lsfg-shared/src/lsfg4.cpp
     source/imports.cpp
     source/main.cpp
     source/nv_service.c
@@ -54,7 +56,9 @@ set_target_properties(
 )
 
 target_compile_definitions(lsfg_plugin PRIVATE SWITCH)
-target_include_directories(lsfg_plugin SYSTEM PRIVATE "${LSFG_SALTYNX_INCLUDE_DIR}")
+target_include_directories(lsfg_plugin SYSTEM PRIVATE
+    "${LSFG_SALTYNX_INCLUDE_DIR}"
+    "${PROJECT_SOURCE_DIR}/third_party/lsfg-shared/public")
 target_link_libraries(
     lsfg_plugin
     PRIVATE

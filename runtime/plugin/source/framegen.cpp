@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "framegen.hpp"
+#include "framegen_v4.hpp"
 
 #include "nv_session.hpp"
 #include "report.hpp"
@@ -40,7 +41,7 @@ constexpr std::array<const char*, 6> preset_dirs{
 constexpr const char* fg_config_path = "sdmc:/switch/lsfg-nx/fg_config.txt";
 constexpr std::uint32_t default_preset = 4; // Quality 1:3
 constexpr std::uint32_t module_count = 25;
-constexpr std::size_t blob_capacity = 368U * 1024U;
+constexpr std::size_t blob_capacity = 516U * 1024U;
 constexpr std::uint32_t max_swapchain = 3;
 constexpr std::uint64_t tick_freq = 19'200'000ULL;
 constexpr std::uint64_t acquire_timeout_ns = 100'000'000ULL; // 100 ms
@@ -48,13 +49,14 @@ constexpr std::uint64_t acquire_timeout_ns = 100'000'000ULL; // 100 ms
 std::uint32_t g_fg_width = 1280;
 std::uint32_t g_fg_height = 720;
 bool g_use_native_res{};
-std::uint32_t g_model_choice{}; // 0 = 3.1 SPIR-V, 1 = 3.3 DXBC (not yet bundled)
+std::uint32_t g_model_choice{}; // 0 = 3.1 SPIR-V, 1 = 4.0 DXBC
+bool g_using_v4{};
 
 using AlignedAllocFn = void* (*)(std::size_t, std::size_t);
 
 // Boot heap for static constructors (__libc_init_array) and small metadata,
 // followed by a private game-thread arena handed to deko3d + std::vector.
-alignas(0x1000) std::uint8_t g_boot_heap[48U * 1024U]{};
+alignas(0x1000) std::uint8_t g_boot_heap[24U * 1024U]{};
 std::size_t g_boot_used{};
 std::uint8_t* g_big_heap{};
 std::size_t g_big_size{};
@@ -319,6 +321,70 @@ void init() noexcept {
         return;
     }
 
+    if (g_use_native_res) {
+        g_fg_width = g_swapchain[0].layout.width;
+        g_fg_height = g_swapchain[0].layout.height;
+    } else {
+        g_fg_width = g_swapchain[0].layout.width < 1280U ? g_swapchain[0].layout.width : 1280U;
+        g_fg_height = g_swapchain[0].layout.height < 720U ? g_swapchain[0].layout.height : 720U;
+    }
+
+    if (g_using_v4) {
+        DkDeviceMaker dm;
+        dkDeviceMakerDefaults(&dm);
+        DkDevice dk_dev = dkDeviceCreate(&dm);
+        if (dk_dev == nullptr) {
+            report::note("fg_init", 0, 8);
+            return;
+        }
+        DkQueueMaker qm;
+        dkQueueMakerDefaults(&qm, dk_dev);
+        qm.flags = DkQueueFlags_Graphics | DkQueueFlags_Compute | DkQueueFlags_MediumPrio
+            | DkQueueFlags_DisableZcull;
+        qm.commandMemorySize = DK_QUEUE_MIN_CMDMEM_SIZE;
+        qm.flushThreshold = DK_QUEUE_MIN_CMDMEM_SIZE / 8U;
+        const std::uint32_t scratch = framegen_v4::max_scratch_bytes();
+        if (scratch != 0) {
+            constexpr std::uint32_t alignment = DK_PER_WARP_SCRATCH_MEM_ALIGNMENT;
+            qm.perWarpScratchMemorySize = (scratch + alignment - 1U) & ~(alignment - 1U);
+        }
+        DkQueue dk_q = dkQueueCreate(&qm);
+        if (dk_q == nullptr) {
+            dkDeviceDestroy(dk_dev);
+            report::note("fg_init", 0, 9);
+            return;
+        }
+        g_device = new backend::Device();
+        if (!succeeded(g_device->adopt(dk_dev, dk_q))) {
+            dkQueueDestroy(dk_q);
+            dkDeviceDestroy(dk_dev);
+            report::note("fg_init", 0, 10);
+            return;
+        }
+        if (!wrap_swapchain(g_device->handle()) || !create_real_backup(g_device->handle())) {
+            report::note("fg_init", 0, 11);
+            return;
+        }
+        if (!framegen_v4::init(g_device->handle(), g_fg_width, g_fg_height, g_preset)) {
+            report::note("fg_init", 0, 15);
+            return;
+        }
+        DkMemBlockMaker cm;
+        dkMemBlockMakerDefaults(&cm, g_device->handle(), DK_MEMBLOCK_ALIGNMENT);
+        cm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+        g_copy_cmd_mem = dkMemBlockCreate(&cm);
+        DkCmdBufMaker cbm;
+        dkCmdBufMakerDefaults(&cbm, g_device->handle());
+        g_copy_cmd = dkCmdBufCreate(&cbm);
+        if (g_copy_cmd_mem == nullptr || g_copy_cmd == nullptr) {
+            report::note("fg_init", 0, 14);
+            return;
+        }
+        report::note("fg_live_ready", arena_mb, 400);
+        g_ready = true;
+        return;
+    }
+
     std::array<std::span<const std::uint8_t>, module_count> modules{};
     for (std::uint32_t i = 0; i < module_count; ++i) {
         modules[i] = {g_blob.data() + g_mod_offset[i], g_mod_size[i]};
@@ -329,14 +395,6 @@ void init() noexcept {
             {g_blob.data(), g_manifest_size}, modules, *g_cache))) {
         report::note("fg_init", 0, 4);
         return;
-    }
-
-    if (g_use_native_res) {
-        g_fg_width = g_swapchain[0].layout.width;
-        g_fg_height = g_swapchain[0].layout.height;
-    } else {
-        g_fg_width = g_swapchain[0].layout.width < 1280U ? g_swapchain[0].layout.width : 1280U;
-        g_fg_height = g_swapchain[0].layout.height < 720U ? g_swapchain[0].layout.height : 720U;
     }
 
     const backend::Request req{
@@ -513,6 +571,16 @@ bool preload() noexcept {
         | ((g_start_debug_view & 3U) << 10U);
     report::init_fg_control(initial_flags, g_preset);
 
+    g_using_v4 = false;
+    if (g_model_choice == 1U) {
+        if (framegen_v4::preload(g_blob)) {
+            g_using_v4 = true;
+            g_preloaded = true;
+            return true;
+        }
+        SaltySDCore_printf("lsfg-nx: v4 cache missing, falling back to 3.1\n");
+    }
+
     const char* const cache_dir = preset_dirs[g_preset];
     std::size_t cursor = 0;
     std::array<char, 200> path{};
@@ -583,8 +651,12 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
     const std::uint32_t sw = g_swapchain[texture_index].layout.width;
     const std::uint32_t sh = g_swapchain[texture_index].layout.height;
     const std::uint32_t hist_slot = g_real_frames & 1U;
-    const DkImage* const hist_dst = g_resources->image(hist_slot);
-    const DkImage* const gen_img = g_resources->image(g_generated_image_idx);
+    const DkImage* const hist_dst = g_using_v4
+        ? framegen_v4::frame_image(hist_slot)
+        : g_resources->image(hist_slot);
+    const DkImage* const gen_img = g_using_v4
+        ? framegen_v4::generated_image()
+        : g_resources->image(g_generated_image_idx);
     if (hist_dst == nullptr || gen_img == nullptr) {
         return false;
     }
@@ -614,9 +686,10 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
     }
 
     // 4. Generate intermediate frame N-0.5 via pre-recorded LSFG command list.
-    const std::uint32_t phase
-        = (alt_phase ? g_real_frames : (g_real_frames - 1U)) % g_cycle_len;
-    dkQueueSubmitCommands(g_device->queue(), g_cmd_lists[phase]);
+    const DkCmdList list = g_using_v4
+        ? framegen_v4::cmd_list(hist_slot)
+        : g_cmd_lists[(alt_phase ? g_real_frames : (g_real_frames - 1U)) % g_cycle_len];
+    dkQueueSubmitCommands(g_device->queue(), list);
     dkQueueWaitIdle(g_device->queue());
     const std::uint64_t lsfg_us = ticks_to_us(armGetSystemTick() - t0);
     if (dkQueueIsInErrorState(g_device->queue())) {

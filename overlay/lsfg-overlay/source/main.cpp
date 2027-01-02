@@ -35,7 +35,7 @@ constexpr std::array<const char*, 6> preset_names{
 };
 constexpr std::array<const char*, 2> model_names{
     "3.1 SPIR-V",
-    "3.3 DXBC (WIP)",
+    "4.0 DXBC",
 };
 
 std::string g_report_status{"not checked"};
