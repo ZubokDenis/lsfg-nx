@@ -29,22 +29,26 @@
 namespace lsfg::plugin::framegen {
 namespace {
 
-constexpr std::array<const char*, 5> preset_dirs{
+constexpr std::array<const char*, 6> preset_dirs{
     "sdmc:/switch/lsfg-nx/cache/159d4b9a4c44fecd937bc68ad6ec69cf454dc47174af274a53965e69e4f6e326", // Perf 1:4
     "sdmc:/switch/lsfg-nx/cache/cdac4d735b988942699824e49da637e1bb3cc5ae8547a509b0f35e0baa226a7a", // Perf 1:3
     "sdmc:/switch/lsfg-nx/cache/0c23001cf4023e3ec45641b05de6c1935a1ae17ad8290e3116e981ca95e1f83c", // Perf 1:2
     "sdmc:/switch/lsfg-nx/cache/89be08473848a2b0acb1cef9637911cc0d5bd5e17772073009a7ec19b5fc7f2f", // Quality 1:4
     "sdmc:/switch/lsfg-nx/cache/8592abc1ce6f7fbaacfa6596906a5d605e90e595af51fbc94706bd941a2e5a66", // Quality 1:3
+    "sdmc:/switch/lsfg-nx/cache/0c79891daed4f8a9f1d6693a33b161b3b39099cfd778dcdbb3525ad55c9c79fe", // Quality 1:2
 };
 constexpr const char* fg_config_path = "sdmc:/switch/lsfg-nx/fg_config.txt";
-constexpr std::uint32_t default_preset = 4; // Quality 1:3
+constexpr std::uint32_t default_preset = 5; // Quality 1:2
 constexpr std::uint32_t module_count = 25;
 constexpr std::size_t blob_capacity = 368U * 1024U;
 constexpr std::uint32_t max_swapchain = 3;
-constexpr std::uint32_t fg_width = 1280;
-constexpr std::uint32_t fg_height = 720;
 constexpr std::uint64_t tick_freq = 19'200'000ULL;
 constexpr std::uint64_t acquire_timeout_ns = 100'000'000ULL; // 100 ms
+
+std::uint32_t g_fg_width = 1280;
+std::uint32_t g_fg_height = 720;
+bool g_use_native_res{};
+std::uint32_t g_model_choice{}; // 0 = 3.1 SPIR-V, 1 = 3.3 DXBC (not yet bundled)
 
 using AlignedAllocFn = void* (*)(std::size_t, std::size_t);
 
@@ -324,10 +328,18 @@ void init() noexcept {
         return;
     }
 
+    if (g_use_native_res) {
+        g_fg_width = g_swapchain[0].layout.width;
+        g_fg_height = g_swapchain[0].layout.height;
+    } else {
+        g_fg_width = g_swapchain[0].layout.width < 1280U ? g_swapchain[0].layout.width : 1280U;
+        g_fg_height = g_swapchain[0].layout.height < 720U ? g_swapchain[0].layout.height : 720U;
+    }
+
     const backend::Request req{
         .config = g_cache->graph.config,
         .precision = cache::Precision::high,
-        .output = {.width = fg_width, .height = fg_height},
+        .output = {.width = g_fg_width, .height = g_fg_height},
         .memory_budget_bytes = 64ULL * 1024U * 1024U,
     };
     g_plan = new backend::Plan();
@@ -445,12 +457,14 @@ void init() noexcept {
 void load_config() noexcept {
     g_start_enabled = true;
     g_preset = default_preset;
+    g_use_native_res = false;
+    g_model_choice = 0;
 
     FILE* const file = SaltySDCore_fopen(fg_config_path, "rb");
     if (file == nullptr) {
         return;
     }
-    std::array<char, 128> text{};
+    std::array<char, 192> text{};
     const std::size_t n = SaltySDCore_fread(text.data(), 1, text.size() - 1U, file);
     SaltySDCore_fclose(file);
     text[n] = '\0';
@@ -462,9 +476,15 @@ void load_config() noexcept {
     }
     if (const std::size_t pos = view.find("preset="); pos != std::string_view::npos) {
         const char ch = view[pos + 7U];
-        if (ch >= '0' && ch <= '4') {
+        if (ch >= '0' && ch <= '5') {
             g_preset = static_cast<std::uint32_t>(ch - '0');
         }
+    }
+    if (const std::size_t pos = view.find("res="); pos != std::string_view::npos) {
+        g_use_native_res = (view[pos + 4U] == '1');
+    }
+    if (const std::size_t pos = view.find("model="); pos != std::string_view::npos) {
+        g_model_choice = (view[pos + 6U] == '1') ? 1U : 0U;
     }
 }
 
@@ -546,8 +566,9 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
 
     const std::uint64_t t0 = armGetSystemTick();
 
-    // 2. Downscale real frame N (1080p) into LSFG history[hist_slot] (720p).
-    if (!run_copy(&g_swapchain[texture_index].image, hist_dst, sw, sh, fg_width, fg_height, true)) {
+    // 2. Copy/downscale real frame N into LSFG history[hist_slot].
+    const bool need_scale = (sw != g_fg_width || sh != g_fg_height);
+    if (!run_copy(&g_swapchain[texture_index].image, hist_dst, sw, sh, g_fg_width, g_fg_height, need_scale)) {
         return false;
     }
 
@@ -557,14 +578,15 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
         return false;
     }
 
-    // 3. Back up real frame N (1080p) before overwriting swapchain slot for N-0.5.
+    // 3. Back up real frame N before overwriting swapchain slot for N-0.5.
     if (!run_copy(&g_swapchain[texture_index].image, &g_real_image, sw, sh, sw, sh, false)) {
         return false;
     }
 
-    // 4. Generate intermediate frame N-0.5 via pre-recorded LSFG command list
-    //    (zero per-frame CtrlMemChunk allocations / zero deko3d leak).
-    const std::uint32_t phase = g_real_frames % g_cycle_len;
+    // 4. Generate intermediate frame N-0.5 via pre-recorded LSFG command list.
+    //    Use (g_real_frames - 1) so history[prev] is treated as OLD and
+    //    history[curr] is treated as NEW (matches test-pattern: hist 0=old, 1=new, phase=0).
+    const std::uint32_t phase = (g_real_frames - 1U) % g_cycle_len;
     dkQueueSubmitCommands(g_device->queue(), g_cmd_lists[phase]);
     dkQueueWaitIdle(g_device->queue());
     const std::uint64_t lsfg_us = ticks_to_us(armGetSystemTick() - t0);
@@ -579,7 +601,7 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
     if (cb.acquire != nullptr && cb.sync != nullptr && cb.sync_wait != nullptr) {
         // Put generated frame N-0.5 into the current slot and present it first.
         if (run_copy(gen_img, &g_swapchain[texture_index].image,
-                fg_width, fg_height, sw, sh, true)) {
+                g_fg_width, g_fg_height, sw, sh, need_scale)) {
             cb.present(cb.queue, cb.window, static_cast<int>(texture_index));
             if (cb.acquire(cb.window, cb.sync, &next_idx) == 0 && next_idx >= 0
                 && static_cast<std::uint32_t>(next_idx) < g_swapchain_count) {

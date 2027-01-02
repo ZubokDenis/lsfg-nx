@@ -25,17 +25,24 @@ constexpr const char* log_path = "sdmc:/SaltySD/saltynx_core.log";
 constexpr const char* fg_config_path = "sdmc:/switch/lsfg-nx/fg_config.txt";
 constexpr const char* fg_flag_path = "sdmc:/switch/lsfg-nx/fg.flag";
 constexpr const char* template_elf_path = "sdmc:/switch/lsfg-nx/lsfg-nx.elf";
-constexpr std::array<const char*, 5> preset_names{
+constexpr std::array<const char*, 6> preset_names{
     "Perf 1:4",
     "Perf 1:3",
     "Perf 1:2",
     "Quality 1:4",
     "Quality 1:3",
+    "Quality 1:2",
+};
+constexpr std::array<const char*, 2> model_names{
+    "3.1 SPIR-V",
+    "3.3 DXBC (WIP)",
 };
 
 std::string g_report_status{"not checked"};
 bool g_fg_enabled{true};
-std::uint32_t g_fg_preset{4}; // Quality 1:3
+std::uint32_t g_fg_preset{5}; // Quality 1:2
+bool g_fg_native_res{};
+std::uint32_t g_fg_model{};
 bool g_fg_active{};
 std::uint32_t g_fg_frame_us{};
 bool g_has_runtime{};
@@ -126,12 +133,14 @@ std::uint64_t g_current_tid{};
 
 void load_fg_config() {
     g_fg_enabled = true;
-    g_fg_preset = 4;
+    g_fg_preset = 5;
+    g_fg_native_res = false;
+    g_fg_model = 0;
     FILE* const file = std::fopen(fg_config_path, "rb");
     if (file == nullptr) {
         return;
     }
-    std::array<char, 128> text{};
+    std::array<char, 192> text{};
     const std::size_t n = std::fread(text.data(), 1, text.size() - 1U, file);
     std::fclose(file);
     text[n] = '\0';
@@ -141,9 +150,15 @@ void load_fg_config() {
     }
     if (const std::size_t pos = view.find("preset="); pos != std::string_view::npos) {
         const char ch = view[pos + 7U];
-        if (ch >= '0' && ch <= '4') {
+        if (ch >= '0' && ch <= '5') {
             g_fg_preset = static_cast<std::uint32_t>(ch - '0');
         }
+    }
+    if (const std::size_t pos = view.find("res="); pos != std::string_view::npos) {
+        g_fg_native_res = (view[pos + 4U] == '1');
+    }
+    if (const std::size_t pos = view.find("model="); pos != std::string_view::npos) {
+        g_fg_model = (view[pos + 6U] == '1') ? 1U : 0U;
     }
 }
 
@@ -152,9 +167,11 @@ void save_fg_config() {
     if (file == nullptr) {
         return;
     }
-    std::fprintf(file, "enabled=%u\npreset=%u\n",
+    std::fprintf(file, "enabled=%u\npreset=%u\nres=%u\nmodel=%u\n",
         g_fg_enabled ? 1U : 0U,
-        static_cast<unsigned>(g_fg_preset));
+        static_cast<unsigned>(g_fg_preset),
+        g_fg_native_res ? 1U : 0U,
+        static_cast<unsigned>(g_fg_model));
     std::fflush(file);
     std::fclose(file);
 }
@@ -344,6 +361,31 @@ public:
             return true;
         });
         list->addItem(preset);
+
+        auto* res_item = new tsl::elm::ListItem("LSFG Res (restart)",
+            g_fg_native_res ? "Native" : "720p");
+        res_item->setClickListener([res_item](const u64 keys) {
+            if ((keys & HidNpadButton_A) == 0) {
+                return false;
+            }
+            g_fg_native_res = !g_fg_native_res;
+            res_item->setValue(g_fg_native_res ? "Native" : "720p");
+            save_fg_config();
+            return true;
+        });
+        list->addItem(res_item);
+
+        auto* model_item = new tsl::elm::ListItem("Model (restart)", model_names[g_fg_model]);
+        model_item->setClickListener([model_item](const u64 keys) {
+            if ((keys & HidNpadButton_A) == 0) {
+                return false;
+            }
+            g_fg_model = (g_fg_model + 1U) % static_cast<std::uint32_t>(model_names.size());
+            model_item->setValue(model_names[g_fg_model]);
+            save_fg_config();
+            return true;
+        });
+        list->addItem(model_item);
 
         list->addItem(new tsl::elm::CategoryHeader("This Game"));
         if (g_current_tid != 0) {
