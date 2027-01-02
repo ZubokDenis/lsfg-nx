@@ -8,9 +8,10 @@ set(plugin_title_ids
 )
 
 get_target_property(prepare_nro_file lsfg_prepare_nro DKP_FILE)
+get_target_property(prepare_v4_nro_file lsfg_prepare_v4_nro DKP_FILE)
 get_target_property(test_pattern_nro_file lsfg_test_pattern_nro DKP_FILE)
 
-if(NOT prepare_nro_file OR NOT test_pattern_nro_file)
+if(NOT prepare_nro_file OR NOT prepare_v4_nro_file OR NOT test_pattern_nro_file)
     message(FATAL_ERROR "Switch NRO targets do not expose their generated files")
 endif()
 
@@ -22,6 +23,9 @@ set(package_commands
     COMMAND "${CMAKE_COMMAND}" -E copy
         "${prepare_nro_file}"
         "${sd_package_root}/switch/lsfg-nx/prepare.nro"
+    COMMAND "${CMAKE_COMMAND}" -E copy
+        "${prepare_v4_nro_file}"
+        "${sd_package_root}/switch/lsfg-nx/prepare-lsfg4.nro"
     COMMAND "${CMAKE_COMMAND}" -E copy
         "${test_pattern_nro_file}"
         "${sd_package_root}/switch/lsfg-nx/test-pattern.nro"
@@ -47,7 +51,7 @@ foreach(title_id IN LISTS plugin_title_ids)
     )
 endforeach()
 
-set(package_dependencies lsfg_prepare_nro lsfg_test_pattern_nro lsfg_plugin)
+set(package_dependencies lsfg_prepare_nro lsfg_prepare_v4_nro lsfg_test_pattern_nro lsfg_plugin)
 
 if(TARGET lsfg_overlay_ovl)
     get_target_property(overlay_ovl_file lsfg_overlay_ovl DKP_FILE)

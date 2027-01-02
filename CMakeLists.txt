@@ -52,7 +52,9 @@ if(LSFG_BUILD_SWITCH_APPS)
 
     include(LsfgDeko3d)
 
+    add_subdirectory(third_party/lsfg-shared)
     add_subdirectory(apps/prepare)
+    add_subdirectory(apps/prepare-lsfg4)
     add_subdirectory(apps/test-pattern)
     add_subdirectory(runtime/plugin)
     add_subdirectory(overlay/lsfg-overlay)
