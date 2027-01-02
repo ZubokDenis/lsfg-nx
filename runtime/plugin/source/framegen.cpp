@@ -46,6 +46,13 @@ constexpr std::size_t blob_capacity = 508U * 1024U; // v4 needs 518,124 B; keeps
 constexpr std::uint32_t max_swapchain = 3;
 constexpr std::uint64_t tick_freq = 19'200'000ULL;
 constexpr std::uint64_t acquire_timeout_ns = 100'000'000ULL; // 100 ms
+constexpr std::uint32_t min_gpu_clock_hz = 240'000'000U;    // auto-pause FG below 240 MHz
+constexpr std::uint32_t gpu_poll_period = 15U;              // check ~2x/sec at 30 FPS
+
+std::uint32_t g_gpu_poll_countdown{};
+bool g_gpu_clock_ok{true};
+bool g_gpu_clk_logged{};
+bool g_gpu_clk_unavailable{};
 
 std::uint32_t g_fg_width = 1280;
 std::uint32_t g_fg_height = 720;
@@ -177,6 +184,48 @@ struct GuardState {
     std::uint32_t last_mode{0xFFFF'FFFFU};
 };
 GuardState* g_guard{};
+
+[[nodiscard]] bool read_gpu_clock_hz(std::uint32_t& out_hz) noexcept {
+    if (g_gpu_clk_unavailable) {
+        return false;
+    }
+    if (R_FAILED(clkrstInitialize())) {
+        g_gpu_clk_unavailable = true;
+        report::note("gpu_clk_unavail", 1, 0);
+        return false;
+    }
+    ClkrstSession ses{};
+    bool ok = false;
+    if (R_SUCCEEDED(clkrstOpenSession(&ses, PcvModuleId_GPU, 3))) {
+        ok = R_SUCCEEDED(clkrstGetClockRate(&ses, &out_hz));
+        clkrstCloseSession(&ses);
+    } else {
+        g_gpu_clk_unavailable = true;
+        report::note("gpu_clk_unavail", 2, 0);
+    }
+    clkrstExit();
+    return ok;
+}
+
+[[nodiscard]] bool check_gpu_clock_ok() noexcept {
+    if (g_gpu_poll_countdown != 0U) {
+        --g_gpu_poll_countdown;
+        return g_gpu_clock_ok;
+    }
+    g_gpu_poll_countdown = gpu_poll_period;
+    std::uint32_t hz = 0;
+    if (!read_gpu_clock_hz(hz)) {
+        g_gpu_clock_ok = true; // fail-safe: don't permanently disable FG if clkrst is blocked
+        return true;
+    }
+    const bool ok = (hz >= min_gpu_clock_hz);
+    if (!g_gpu_clk_logged || ok != g_gpu_clock_ok) {
+        g_gpu_clk_logged = true;
+        report::note("gpu_clk_gate", hz / 1'000'000U, ok ? 1ULL : 0ULL);
+    }
+    g_gpu_clock_ok = ok;
+    return ok;
+}
 
 [[nodiscard]] std::uint64_t ticks_to_us(const std::uint64_t ticks) noexcept {
     return (ticks * 1'000'000ULL) / tick_freq;
@@ -893,6 +942,11 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
         return false;
     }
     if (!report::fg_live_enabled()) {
+        g_has_prev = false;
+        report::set_fg_status(false, 0);
+        return false;
+    }
+    if (!check_gpu_clock_ok()) {
         g_has_prev = false;
         report::set_fg_status(false, 0);
         return false;

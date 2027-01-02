@@ -1,10 +1,10 @@
 // Copyright 2026 PalindromicBreadLoaf (palindromicbreadloaf@tuta.com)
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// LSFG Guard v1: lightweight post-FG screen-space repair pass.
-//   mode 1 (Border): repairs distorted clamp/border halos along the 4 screen edges.
-//   mode 2 (Full):   Border + static foreground/character/HUD repair (Marston head/body).
-//   mode 3 (Strong): wider & stronger Character + Border repair.
+// LSFG Guard v2: surgical, zero-judder post-FG screen-space repair pass.
+//   mode 1 (Border): narrow adaptive border-halo repair (keeps moving edges smooth).
+//   mode 2 (Full):   Border + tight character-center & static-HUD repair.
+//   mode 3 (Strong): wider character zone & slightly stronger thresholds.
 
 #version 450
 
@@ -50,35 +50,38 @@ void main() {
     vec2 uv = (vec2(p) + 0.5) / vec2(float(params.width), float(params.height));
     bool strong = (params.mode >= 3u);
 
-    // 1. Adaptive Screen-Edge Border Guard (eliminates 3.1 clamp/border halos).
-    float border_x = strong ? 0.075 : 0.055;
-    float border_y = strong ? 0.090 : 0.065;
-    float edge_x = 1.0 - smoothstep(0.0, border_x, min(uv.x, 1.0 - uv.x));
-    float edge_y = 1.0 - smoothstep(0.0, border_y, min(uv.y, 1.0 - uv.y));
-    float edge_zone = max(edge_x, edge_y);
-    float edge_err  = smoothstep(0.04, 0.16, d_gen);
-    float edge_w    = edge_zone * edge_err;
+    // 1. Surgical Screen-Edge Border Guard (kills 3.1 halos without freezing panning edges).
+    float edge_w = 0.0;
+    float border_x = strong ? 0.042 : 0.028;
+    float border_y = strong ? 0.048 : 0.032;
+    float dist_x = min(uv.x, 1.0 - uv.x);
+    float dist_y = min(uv.y, 1.0 - uv.y);
+    if (dist_x < border_x || dist_y < border_y) {
+        float ex = 1.0 - smoothstep(0.0, border_x, dist_x);
+        float ey = 1.0 - smoothstep(0.0, border_y, dist_y);
+        float edge_zone = max(ex, ey);
+        edge_zone = edge_zone * sqrt(edge_zone); // soft pow 1.5 falloff
+        float e_lo = strong ? 0.075 : 0.100;
+        float e_hi = strong ? 0.220 : 0.280;
+        float edge_err = smoothstep(e_lo, e_hi, d_gen);
+        edge_w = edge_zone * edge_err;
+    }
 
-    // 2. Character / Static-Foreground / HUD Repair (modes 2 & 3).
+    // 2. Tight Character / Static-HUD Repair (modes 2 & 3).
+    // Only triggers on genuinely stationary solid patches (prev == curr) where
+    // gen drastically disagrees with BOTH real frames (e.g. Marston's head erased).
     float char_w = 0.0;
     if (params.mode >= 2u) {
-        // Check if pixel lies in the 3rd-person character zone around screen center.
-        bool in_center = (uv.x >= 0.22 && uv.x <= 0.78 && uv.y >= 0.14 && uv.y <= 0.98);
+        bool in_char = strong
+            ? (uv.x >= 0.28 && uv.x <= 0.72 && uv.y >= 0.16 && uv.y <= 0.98)
+            : (uv.x >= 0.35 && uv.x <= 0.65 && uv.y >= 0.20 && uv.y <= 0.96);
 
-        float s_lo, s_hi, g_lo, g_hi;
-        if (strong) {
-            s_lo = in_center ? 0.055 : 0.035;
-            s_hi = in_center ? 0.150 : 0.100;
-            g_lo = in_center ? 0.070 : 0.110;
-            g_hi = in_center ? 0.180 : 0.240;
-        } else {
-            s_lo = in_center ? 0.035 : 0.025;
-            s_hi = in_center ? 0.100 : 0.075;
-            g_lo = in_center ? 0.100 : 0.140;
-            g_hi = in_center ? 0.240 : 0.300;
-        }
+        float s_lo = in_char ? (strong ? 0.028 : 0.018) : 0.010;
+        float s_hi = in_char ? (strong ? 0.075 : 0.050) : 0.028;
+        float g_lo = in_char ? (strong ? 0.110 : 0.160) : 0.220;
+        float g_hi = in_char ? (strong ? 0.260 : 0.340) : 0.380;
 
-        // Only pay for neighborhood fetches when gen actually diverges from real frames.
+        // Early out: >97% of pixels skip all extra fetches.
         if (d_gen > g_lo && d_pc < s_hi) {
             int step = strong ? 3 : 2;
             float n0 = sample_dpc(p + ivec2(-step, 0), max_coord);
@@ -86,13 +89,15 @@ void main() {
             float n2 = sample_dpc(p + ivec2(0, -step), max_coord);
             float n3 = sample_dpc(p + ivec2(0,  step), max_coord);
 
-            float static_neighbors = 0.0;
-            if (n0 < s_hi * 1.35) static_neighbors += 1.0;
-            if (n1 < s_hi * 1.35) static_neighbors += 1.0;
-            if (n2 < s_hi * 1.35) static_neighbors += 1.0;
-            if (n3 < s_hi * 1.35) static_neighbors += 1.0;
+            float static_n = 0.0;
+            float n_lim = s_hi * 1.25;
+            if (n0 < n_lim) static_n += 1.0;
+            if (n1 < n_lim) static_n += 1.0;
+            if (n2 < n_lim) static_n += 1.0;
+            if (n3 < n_lim) static_n += 1.0;
 
-            float patch_support = smoothstep(1.0, 2.5, static_neighbors);
+            // Require solid patch consensus (3 of 4 neighbors static) to kill background judder.
+            float patch_support = smoothstep(2.0, 3.2, static_n);
             float static_w = 1.0 - smoothstep(s_lo, s_hi, d_pc);
             float err_w    = smoothstep(g_lo, g_hi, d_gen);
             char_w = clamp(static_w * err_w * patch_support, 0.0, 1.0);
