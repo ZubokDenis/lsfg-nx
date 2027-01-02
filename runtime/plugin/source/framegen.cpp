@@ -42,7 +42,7 @@ constexpr std::array<const char*, 6> preset_dirs{
 constexpr const char* fg_config_path = "sdmc:/switch/lsfg-nx/fg_config.txt";
 constexpr std::uint32_t default_preset = 4; // Quality 1:3
 constexpr std::uint32_t module_count = 25;
-constexpr std::size_t blob_capacity = 512U * 1024U;
+constexpr std::size_t blob_capacity = 508U * 1024U; // v4 needs 518,124 B; keeps .bss < 0xfa000
 constexpr std::uint32_t max_swapchain = 3;
 constexpr std::uint64_t tick_freq = 19'200'000ULL;
 constexpr std::uint64_t acquire_timeout_ns = 100'000'000ULL; // 100 ms
