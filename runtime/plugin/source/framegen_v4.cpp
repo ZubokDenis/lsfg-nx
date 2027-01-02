@@ -8,6 +8,7 @@
 #include <lsfg/lsfg4.hpp>
 
 #include <saltysd_core.h>
+#include <useful.h>
 
 #include <algorithm>
 #include <array>
