@@ -44,7 +44,7 @@ constexpr std::uint32_t module_count = 25;
 constexpr std::size_t blob_capacity = 512U * 1024U;
 constexpr std::uint32_t max_swapchain = 3;
 constexpr std::uint64_t tick_freq = 19'200'000ULL;
-constexpr std::uint64_t acquire_timeout_ns = 100'000'000ULL; // 100 ms
+constexpr std::uint64_t acquire_timeout_ns = 50'000'000ULL; // 50 ms
 
 std::uint32_t g_fg_width = 1280;
 std::uint32_t g_fg_height = 720;
@@ -138,13 +138,14 @@ std::uint32_t g_cycle_len{};
 backend::Plan* g_plan{};
 backend::Schedule* g_schedule{};
 cache::Loaded* g_cache{};
+// Pre-recorded copy/blit command lists so every frame runs with zero
+// dkCmdBufClear/AddMemory overhead and zero intermediate dkQueueWaitIdle stalls.
+constexpr std::uint32_t copy_slice_bytes = 0x1000U;
+constexpr std::uint32_t copy_slice_count = 2U * max_swapchain + max_swapchain; // 9 lists
 DkMemBlock g_copy_cmd_mem{};
 DkCmdBuf g_copy_cmd{};
-
-// Backup of the current real 1080p frame so we can present generated N-0.5
-// on slot `index` and real N on the next acquired slot without overwriting it.
-DkMemBlock g_real_mem{};
-DkImage g_real_image{};
+std::array<std::array<DkCmdList, max_swapchain>, 2> g_pre_lists{};
+std::array<DkCmdList, max_swapchain> g_gen_out_lists{};
 
 [[nodiscard]] std::uint64_t ticks_to_us(const std::uint64_t ticks) noexcept {
     return (ticks * 1'000'000ULL) / tick_freq;
@@ -282,43 +283,14 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
     return g_swapchain_count >= 2;
 }
 
-[[nodiscard]] bool create_real_backup(const DkDevice device) noexcept {
-    const coexistence::ExternalLayout& ref = g_swapchain[0].layout;
-    DkImageLayoutMaker maker;
-    dkImageLayoutMakerDefaults(&maker, device);
-    maker.type = DkImageType_2D;
-    maker.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
-    maker.format = DkImageFormat_RGBA8_Unorm;
-    maker.msMode = DkMsMode_1x;
-    maker.dimensions[0] = ref.width;
-    maker.dimensions[1] = ref.height;
-    maker.dimensions[2] = 1;
-    maker.mipLevels = 1;
-
-    DkImageLayout layout{};
-    dkImageLayoutInitialize(&layout, &maker);
-    const std::uint64_t size = dkImageLayoutGetSize(&layout);
-    const std::uint64_t mask = DK_MEMBLOCK_ALIGNMENT - 1ULL;
-    const std::uint32_t rounded = static_cast<std::uint32_t>((size + mask) & ~mask);
-
-    DkMemBlockMaker mm;
-    dkMemBlockMakerDefaults(&mm, device, rounded);
-    mm.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
-    g_real_mem = dkMemBlockCreate(&mm);
-    if (g_real_mem == nullptr) {
-        return false;
-    }
-    dkImageInitialize(&g_real_image, &layout, g_real_mem, 0);
-    return true;
-}
-
-[[nodiscard]] bool run_copy(
+[[nodiscard]] DkCmdList record_copy_list(
+    const std::uint32_t slice_idx,
     const DkImage* const src, const DkImage* const dst,
     const std::uint32_t sw, const std::uint32_t sh,
     const std::uint32_t dw, const std::uint32_t dh,
     const bool blit) noexcept {
     dkCmdBufClear(g_copy_cmd);
-    dkCmdBufAddMemory(g_copy_cmd, g_copy_cmd_mem, 0, DK_MEMBLOCK_ALIGNMENT);
+    dkCmdBufAddMemory(g_copy_cmd, g_copy_cmd_mem, slice_idx * copy_slice_bytes, copy_slice_bytes);
     dkCmdBufBarrier(g_copy_cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
     DkImageView sv;
     dkImageViewDefaults(&sv, src);
@@ -332,13 +304,59 @@ extern "C" void* _sbrk_r(struct _reent* /*reent*/, const std::ptrdiff_t incr) {
         dkCmdBufCopyImage(g_copy_cmd, &sv, &sr, &dv, &dr, 0);
     }
     dkCmdBufBarrier(g_copy_cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
-    const DkCmdList list = dkCmdBufFinishList(g_copy_cmd);
-    if (list == 0) {
+    return dkCmdBufFinishList(g_copy_cmd);
+}
+
+[[nodiscard]] bool build_copy_lists(const DkDevice device) noexcept {
+    const std::uint32_t mem_bytes = copy_slice_count * copy_slice_bytes;
+    DkMemBlockMaker cm;
+    dkMemBlockMakerDefaults(&cm, device, mem_bytes);
+    cm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    g_copy_cmd_mem = dkMemBlockCreate(&cm);
+    DkCmdBufMaker cbm;
+    dkCmdBufMakerDefaults(&cbm, device);
+    g_copy_cmd = dkCmdBufCreate(&cbm);
+    if (g_copy_cmd_mem == nullptr || g_copy_cmd == nullptr) {
         return false;
     }
-    dkQueueSubmitCommands(g_device->queue(), list);
-    dkQueueWaitIdle(g_device->queue());
-    return !dkQueueIsInErrorState(g_device->queue());
+
+    const DkImage* const gen_img = g_using_v4
+        ? framegen_v4::generated_image()
+        : g_resources->image(g_generated_image_idx);
+    if (gen_img == nullptr) {
+        return false;
+    }
+
+    std::uint32_t slice = 0;
+    for (std::uint32_t h = 0; h < 2U; ++h) {
+        const DkImage* const hist_dst = g_using_v4
+            ? framegen_v4::frame_image(h)
+            : g_resources->image(h);
+        if (hist_dst == nullptr) {
+            return false;
+        }
+        for (std::uint32_t s = 0; s < g_swapchain_count; ++s) {
+            const std::uint32_t sw = g_swapchain[s].layout.width;
+            const std::uint32_t sh = g_swapchain[s].layout.height;
+            const bool need_scale = (sw != g_fg_width || sh != g_fg_height);
+            g_pre_lists[h][s] = record_copy_list(
+                slice++, &g_swapchain[s].image, hist_dst, sw, sh, g_fg_width, g_fg_height, need_scale);
+            if (g_pre_lists[h][s] == 0) {
+                return false;
+            }
+        }
+    }
+    for (std::uint32_t s = 0; s < g_swapchain_count; ++s) {
+        const std::uint32_t sw = g_swapchain[s].layout.width;
+        const std::uint32_t sh = g_swapchain[s].layout.height;
+        const bool need_scale = (sw != g_fg_width || sh != g_fg_height);
+        g_gen_out_lists[s] = record_copy_list(
+            slice++, gen_img, &g_swapchain[s].image, g_fg_width, g_fg_height, sw, sh, need_scale);
+        if (g_gen_out_lists[s] == 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void init() noexcept {
@@ -397,7 +415,7 @@ void init() noexcept {
             report::note("fg_init", 0, 10);
             return;
         }
-        if (!wrap_swapchain(g_device->handle()) || !create_real_backup(g_device->handle())) {
+        if (!wrap_swapchain(g_device->handle())) {
             report::note("fg_init", 0, 11);
             return;
         }
@@ -405,14 +423,7 @@ void init() noexcept {
             report::note("fg_init", 0, 15);
             return;
         }
-        DkMemBlockMaker cm;
-        dkMemBlockMakerDefaults(&cm, g_device->handle(), DK_MEMBLOCK_ALIGNMENT);
-        cm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
-        g_copy_cmd_mem = dkMemBlockCreate(&cm);
-        DkCmdBufMaker cbm;
-        dkCmdBufMakerDefaults(&cbm, g_device->handle());
-        g_copy_cmd = dkCmdBufCreate(&cbm);
-        if (g_copy_cmd_mem == nullptr || g_copy_cmd == nullptr) {
+        if (!build_copy_lists(g_device->handle())) {
             report::note("fg_init", 0, 14);
             return;
         }
@@ -500,7 +511,7 @@ void init() noexcept {
         return;
     }
 
-    if (!wrap_swapchain(g_device->handle()) || !create_real_backup(g_device->handle())) {
+    if (!wrap_swapchain(g_device->handle())) {
         report::note("fg_init", 0, 11);
         return;
     }
@@ -536,14 +547,7 @@ void init() noexcept {
         }
     }
 
-    DkMemBlockMaker cm;
-    dkMemBlockMakerDefaults(&cm, g_device->handle(), DK_MEMBLOCK_ALIGNMENT);
-    cm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
-    g_copy_cmd_mem = dkMemBlockCreate(&cm);
-    DkCmdBufMaker cbm;
-    dkCmdBufMakerDefaults(&cbm, g_device->handle());
-    g_copy_cmd = dkCmdBufCreate(&cbm);
-    if (g_copy_cmd_mem == nullptr || g_copy_cmd == nullptr) {
+    if (!build_copy_lists(g_device->handle())) {
         report::note("fg_init", 0, 14);
         return;
     }
@@ -687,16 +691,9 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
     const bool alt_phase = (live_flags & (1U << 9U)) != 0U;
     const std::uint32_t debug_view = (live_flags >> 10U) & 3U; // 0=Normal, 1=GenOnly, 2=RealOnly
 
-    const std::uint32_t sw = g_swapchain[texture_index].layout.width;
-    const std::uint32_t sh = g_swapchain[texture_index].layout.height;
     const std::uint32_t hist_slot = g_real_frames & 1U;
-    const DkImage* const hist_dst = g_using_v4
-        ? framegen_v4::frame_image(hist_slot)
-        : g_resources->image(hist_slot);
-    const DkImage* const gen_img = g_using_v4
-        ? framegen_v4::generated_image()
-        : g_resources->image(g_generated_image_idx);
-    if (hist_dst == nullptr || gen_img == nullptr) {
+    const DkCmdList pre_list = g_pre_lists[hist_slot][texture_index];
+    if (pre_list == 0) {
         return false;
     }
 
@@ -705,91 +702,119 @@ bool on_present(const PresentCallbacks& cb, const std::uint32_t texture_index) n
         cb.queue_finish(cb.queue);
     }
 
+    const DkQueue q = g_device->queue();
     const std::uint64_t t0 = armGetSystemTick();
 
     // 2. Copy/downscale real frame N into LSFG history[hist_slot].
-    const bool need_scale = (sw != g_fg_width || sh != g_fg_height);
-    if (!run_copy(&g_swapchain[texture_index].image, hist_dst, sw, sh, g_fg_width, g_fg_height, need_scale)) {
-        return false;
-    }
+    dkQueueSubmitCommands(q, pre_list);
 
     if (!g_has_prev) {
+        dkQueueWaitIdle(q);
         g_has_prev = true;
         ++g_real_frames;
         return false;
     }
 
-    // 3. Back up real frame N before overwriting swapchain slot for N-0.5.
-    if (!run_copy(&g_swapchain[texture_index].image, &g_real_image, sw, sh, sw, sh, false)) {
-        return false;
-    }
-
-    // 4. Generate intermediate frame N-0.5 via pre-recorded LSFG command list.
-    const DkCmdList list = g_using_v4
+    // 3. Queue LSFG generation immediately after copy_in (no WaitIdle in between).
+    const DkCmdList lsfg_list = g_using_v4
         ? framegen_v4::cmd_list(hist_slot)
         : g_cmd_lists[(alt_phase ? g_real_frames : (g_real_frames - 1U)) % g_cycle_len];
-    dkQueueSubmitCommands(g_device->queue(), list);
-    dkQueueWaitIdle(g_device->queue());
-    const std::uint64_t lsfg_us = ticks_to_us(armGetSystemTick() - t0);
-    if (dkQueueIsInErrorState(g_device->queue())) {
-        ++g_real_frames;
-        return false;
-    }
+    dkQueueSubmitCommands(q, lsfg_list);
 
-    // Debug view 2: Real Only (skip extra present, show original real N).
+    // Debug view 2: Real Only (keep history fresh, show original real N untouched).
     if (debug_view == 2U) {
+        dkQueueWaitIdle(q);
+        const std::uint64_t lsfg_us = ticks_to_us(armGetSystemTick() - t0);
         ++g_real_frames;
-        report::set_fg_status(true, static_cast<std::uint32_t>(lsfg_us));
+        report::set_fg_status(!dkQueueIsInErrorState(q), static_cast<std::uint32_t>(lsfg_us));
         return false;
     }
 
-    // Debug view 1: Gen Only (replace slot with generated N-0.5, single present).
+    // Debug view 1: Gen Only (write generated N-0.5 into slot, single wait & present).
     if (debug_view == 1U) {
-        if (run_copy(gen_img, &g_swapchain[texture_index].image,
-                g_fg_width, g_fg_height, sw, sh, need_scale)) {
-            cb.present(cb.queue, cb.window, static_cast<int>(texture_index));
+        const DkCmdList gen_out = g_gen_out_lists[texture_index];
+        if (gen_out == 0) {
+            dkQueueWaitIdle(q);
             ++g_real_frames;
-            ++g_generated_frames;
-            report::set_fg_status(true, static_cast<std::uint32_t>(lsfg_us));
-            return true;
+            return false;
         }
+        dkQueueSubmitCommands(q, gen_out);
+        dkQueueWaitIdle(q);
+        const std::uint64_t lsfg_us = ticks_to_us(armGetSystemTick() - t0);
+        if (dkQueueIsInErrorState(q)) {
+            ++g_real_frames;
+            return false;
+        }
+        cb.present(cb.queue, cb.window, static_cast<int>(texture_index));
         ++g_real_frames;
-        return false;
+        ++g_generated_frames;
+        report::set_fg_status(true, static_cast<std::uint32_t>(lsfg_us));
+        return true;
     }
 
-    // 5. Normal 2x presentation: either Gen->Real or Real->Gen.
+    // 4. Zero-backup 2x presentation:
+    //    - Gen -> Real (default): kick GPU now, acquire next_idx overlapping LSFG,
+    //      blit Gen into next_idx, present next_idx, then present untouched Real(texture_index).
+    //    - Real -> Gen: wait for pre+LSFG, present untouched Real(texture_index),
+    //      acquire next_idx, blit Gen into next_idx, present next_idx.
+    //    Eliminates both full 1080p backup/restore copies (~32 MB/frame saved!).
     int next_idx = -1;
-    bool have_next = false;
-    if (cb.acquire != nullptr && cb.sync != nullptr && cb.sync_wait != nullptr) {
-        const auto write_gen = [&](const std::uint32_t slot) {
-            return run_copy(gen_img, &g_swapchain[slot].image,
-                g_fg_width, g_fg_height, sw, sh, need_scale);
-        };
-        const auto write_real = [&](const std::uint32_t slot) {
-            return run_copy(&g_real_image, &g_swapchain[slot].image, sw, sh, sw, sh, false);
-        };
-        const bool first_ok = swap_order ? write_real(texture_index) : write_gen(texture_index);
-        if (first_ok) {
-            cb.present(cb.queue, cb.window, static_cast<int>(texture_index));
-            if (cb.acquire(cb.window, cb.sync, &next_idx) == 0 && next_idx >= 0
-                && static_cast<std::uint32_t>(next_idx) < g_swapchain_count) {
-                (void)cb.sync_wait(cb.sync, acquire_timeout_ns);
-                const bool second_ok = swap_order
-                    ? write_gen(static_cast<std::uint32_t>(next_idx))
-                    : write_real(static_cast<std::uint32_t>(next_idx));
-                if (second_ok) {
+    std::uint64_t lsfg_us = 0;
+
+    if (!swap_order) {
+        // Kick pre_list + lsfg_list so GPU executes while CPU acquires next_idx.
+        dkQueueFlush(q);
+
+        bool got_next = false;
+        if (cb.acquire != nullptr && cb.sync != nullptr && cb.sync_wait != nullptr) {
+            if (cb.acquire(cb.window, cb.sync, &next_idx) == 0
+                && next_idx >= 0
+                && static_cast<std::uint32_t>(next_idx) < g_swapchain_count
+                && static_cast<std::uint32_t>(next_idx) != texture_index) {
+                const int wr = cb.sync_wait(cb.sync, acquire_timeout_ns);
+                got_next = (wr != 2);
+            }
+        }
+
+        if (!got_next || g_gen_out_lists[static_cast<std::uint32_t>(next_idx)] == 0) {
+            dkQueueWaitIdle(q);
+            ++g_real_frames;
+            return false; // Real(N) in texture_index is untouched.
+        }
+
+        dkQueueSubmitCommands(q, g_gen_out_lists[static_cast<std::uint32_t>(next_idx)]);
+        dkQueueWaitIdle(q);
+        lsfg_us = ticks_to_us(armGetSystemTick() - t0);
+        if (dkQueueIsInErrorState(q)) {
+            ++g_real_frames;
+            return false;
+        }
+        cb.present(cb.queue, cb.window, next_idx);
+        cb.present(cb.queue, cb.window, static_cast<int>(texture_index));
+    } else {
+        dkQueueWaitIdle(q);
+        lsfg_us = ticks_to_us(armGetSystemTick() - t0);
+        if (dkQueueIsInErrorState(q)) {
+            ++g_real_frames;
+            return false;
+        }
+        cb.present(cb.queue, cb.window, static_cast<int>(texture_index));
+
+        if (cb.acquire != nullptr && cb.sync != nullptr && cb.sync_wait != nullptr
+            && cb.acquire(cb.window, cb.sync, &next_idx) == 0
+            && next_idx >= 0
+            && static_cast<std::uint32_t>(next_idx) < g_swapchain_count
+            && static_cast<std::uint32_t>(next_idx) != texture_index) {
+            const int wr = cb.sync_wait(cb.sync, acquire_timeout_ns);
+            const DkCmdList gen_out = g_gen_out_lists[static_cast<std::uint32_t>(next_idx)];
+            if (wr != 2 && gen_out != 0) {
+                dkQueueSubmitCommands(q, gen_out);
+                dkQueueWaitIdle(q);
+                if (!dkQueueIsInErrorState(q)) {
                     cb.present(cb.queue, cb.window, next_idx);
-                    have_next = true;
                 }
             }
         }
-    }
-
-    if (!have_next) {
-        // Fallback: restore real frame N into current slot and let caller present it.
-        (void)run_copy(&g_real_image, &g_swapchain[texture_index].image, sw, sh, sw, sh, false);
-        ++g_real_frames;
-        return false;
     }
 
     ++g_real_frames;
